@@ -80,10 +80,18 @@ io.on("connection", (socket) => {
       socket.join(`police:${socket.user.id}`);
     }
   }
+  socket.on("join:user", (data) => {
+    const uid = data?.userId || data?.id;
+    if (uid) socket.join(`user:${String(uid)}`);
+  });
   socket.on("join:admins", () => socket.join("admins"));
   socket.on("join:police", (data) => {
     socket.join("police");
     if (data?.officerId) socket.join(`police:${data.officerId}`);
+  });
+  socket.on("join:shadow", (data) => {
+    const tok = String(data?.token || "").trim();
+    if (tok) socket.join(`shadow:${tok}`);
   });
 });
 app.use(cors({
@@ -111,6 +119,10 @@ const chatRoutes = require("./src/routes/chat");
 const anomaliesRoutes = require("./src/routes/anomalies");
 const policeRoutes = require("./src/routes/police");
 const updatesRoutes = require("./src/routes/updates");
+const iotRoutes = require("./src/routes/iot");
+const hazardsRoutes = require("./src/routes/hazards");
+const trafficRoutes = require("./src/routes/traffic");
+const { renderPublicShadowHtml } = require("./src/services/tripShadowService");
 const authMiddleware = require("./src/middleware/auth");
 const Announcement = require("./src/models/Announcement");
 
@@ -129,9 +141,18 @@ app.use("/chat", chatRoutes);
 app.use("/anomalies", anomaliesRoutes);
 app.use("/police", policeRoutes);
 app.use("/updates", updatesRoutes);
+app.use("/iot", iotRoutes);
+app.use("/hazards", hazardsRoutes);
+app.use("/traffic", trafficRoutes);
 app.get("/announcements", async (_req, res) => {
   try { res.json(await Announcement.find({ published: true }).sort({ createdAt: -1 }).limit(50).lean()); }
   catch { res.status(500).json({ error: "Could not load safety announcements" }); }
+});
+
+// Public No-App Family Live Shadow Dashboard (/live/t-xxxxx)
+app.get("/live/:token", (req, res) => {
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.send(renderPublicShadowHtml(req.params.token));
 });
 
 app.use((err, _req, res, _next) => {

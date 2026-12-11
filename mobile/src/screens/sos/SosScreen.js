@@ -79,8 +79,13 @@ export default function SosScreen({ navigation }) {
           ? res.data.incidents
           : [];
         if (isMounted) {
+          const threeHoursMs = 3 * 60 * 60 * 1000;
           const open = incidents.find(
-            (inc) => inc && inc.status !== 'resolved' && inc.status !== 'cancelled'
+            (inc) =>
+              inc &&
+              inc.status !== 'resolved' &&
+              inc.status !== 'cancelled' &&
+              Date.now() - new Date(inc.createdAt || 0).getTime() < threeHoursMs
           );
           setActiveIncident(open || null);
         }
@@ -229,11 +234,32 @@ export default function SosScreen({ navigation }) {
         );
       }
     } catch (err) {
-      // 2. Offline / No Data Detected -> AUTOMATIC FALLBACK TO OFFLINE SMS BEACON
-      console.log('Online SOS failed, switching to Offline SMS Fallback Beacon:', err.message);
-      await handleTriggerOfflineSmsBeacon(
-        'No cellular data or internet network detected. Automatically activating Offline SMS Beacon mode.'
-      );
+      const msg = String(err?.message || '').toLowerCase();
+      const isNetworkOfflineError =
+        msg.includes('network error') ||
+        msg.includes('cannot reach') ||
+        msg.includes('timeout') ||
+        msg.includes('econn') ||
+        msg.includes('failed to fetch');
+
+      if (isNetworkOfflineError) {
+        // 2. Truly Offline / No Data Detected -> AUTOMATIC FALLBACK TO OFFLINE SMS BEACON
+        console.log('Online SOS network unreachable, switching to Offline SMS Fallback Beacon:', err.message);
+        await handleTriggerOfflineSmsBeacon(
+          'No cellular data or internet network detected. Automatically activating Offline SMS Beacon mode.'
+        );
+      } else {
+        // Server responded (e.g., 401 session expired): do NOT disguise as Offline SMS Beacon
+        console.warn('Online SOS server error:', err.message);
+        if (msg.includes('authentication required') || msg.includes('invalid token') || msg.includes('inactive')) {
+          Alert.alert(
+            'Session Expired',
+            'Please go to Profile -> Sign Out and log back in so your Emergency SOS transmits under your tourist account.'
+          );
+        } else {
+          Alert.alert('SOS Error', err.message || 'Could not dispatch Emergency SOS.');
+        }
+      }
     } finally {
       setIsSubmitting(false);
       setCountdown(null);

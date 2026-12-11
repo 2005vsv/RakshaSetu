@@ -10,6 +10,8 @@ import {
   Linking,
   Platform,
   Alert,
+  Modal,
+  ActivityIndicator,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useAuth } from '../../context/AuthContext';
@@ -195,6 +197,9 @@ export default function DashboardScreen({ navigation }) {
   const [incidentsCount, setIncidentsCount] = useState(0);
   const [currentCoords, setCurrentCoords] = useState(() => locationService.lastLocation || null);
   const [activeZones, setActiveZones] = useState([]);
+  const [envScan, setEnvScan] = useState(null);
+  const [scanningEnv, setScanningEnv] = useState(false);
+  const [showEnvRadarModal, setShowEnvRadarModal] = useState(false);
   const [riskAssessment, setRiskAssessment] = useState({
     safetyScore: 95,
     riskScore: 5,
@@ -208,6 +213,34 @@ export default function DashboardScreen({ navigation }) {
     insideZone: null,
     hasActiveSos: false,
   });
+
+  const fetchEnvironmentalHazards = useCallback(async (targetCoords = null, scenario = '') => {
+    const loc = targetCoords || currentCoords || locationService.lastLocation;
+    if (!loc || !Number.isFinite(Number(loc.latitude)) || !Number.isFinite(Number(loc.longitude))) {
+      return;
+    }
+    setScanningEnv(true);
+    try {
+      const params = {
+        lat: Number(loc.latitude),
+        lng: Number(loc.longitude),
+        ...(scenario ? { scenario } : {}),
+      };
+      const res = await apiClient.get(API_ENDPOINTS.HAZARDS_LIVE, { params, timeout: 14000 });
+      if (res?.data?.success) {
+        setEnvScan(res.data);
+      }
+    } catch (_) {
+    } finally {
+      setScanningEnv(false);
+    }
+  }, [currentCoords]);
+
+  useEffect(() => {
+    if (currentCoords && Number.isFinite(Number(currentCoords.latitude)) && Number.isFinite(Number(currentCoords.longitude))) {
+      fetchEnvironmentalHazards(currentCoords);
+    }
+  }, [currentCoords, fetchEnvironmentalHazards]);
 
   // Fast concurrent data loading via Promise.allSettled
   const loadDashboardData = useCallback(async () => {
@@ -342,6 +375,8 @@ export default function DashboardScreen({ navigation }) {
     const unsubGeoUpdated = socketService.on('geofence:updated', () => loadDashboardData());
     const unsubGeoDeleted = socketService.on('geofence:deleted', () => loadDashboardData());
     const unsubGeoDeact = socketService.on('geofence:deactivated', () => loadDashboardData());
+    const unsubIotDisaster = socketService.on('iot:disaster', () => loadDashboardData());
+    const unsubIotResolved = socketService.on('iot:resolved', () => loadDashboardData());
 
     // Hook location service geofence warning callback
     locationService.onGeofenceWarning = () => {
@@ -357,6 +392,8 @@ export default function DashboardScreen({ navigation }) {
       unsubGeoUpdated();
       unsubGeoDeleted();
       unsubGeoDeact();
+      unsubIotDisaster();
+      unsubIotResolved();
       locationService.onGeofenceWarning = null;
     };
   }, [loadDashboardData]);
@@ -501,7 +538,61 @@ export default function DashboardScreen({ navigation }) {
         </View>
       </View>
 
-      {/* 🤖 Raksha AI Smart Tourist Safety Assistant Card */}
+      {/* Open-Meteo Live Weather & Disaster Radar Hero Button (Replaces Large SOS Button, Directly Below Metric Cards) */}
+      <TouchableOpacity
+        style={[
+          styles.envRadarHeroBtn,
+          envScan?.overallLevel === 'CRITICAL'
+            ? { backgroundColor: '#7f1d1d', borderColor: '#ef4444' }
+            : envScan?.overallLevel === 'WARNING' || envScan?.overallLevel === 'ADVISORY'
+            ? { backgroundColor: '#78350f', borderColor: '#f59e0b' }
+            : null,
+        ]}
+        activeOpacity={0.85}
+        onPress={() => setShowEnvRadarModal(true)}
+      >
+        <View style={styles.envRadarIconContainer}>
+          <Ionicons
+            name={Array.isArray(envScan?.hazards) && envScan.hazards.length > 0 ? 'thunderstorm' : 'partly-sunny'}
+            size={28}
+            color="#38bdf8"
+          />
+        </View>
+        <View style={styles.sosTextContainer}>
+          <Text style={styles.envHeroTitle} numberOfLines={1}>
+            {envScan?.weather
+              ? `🌦️ ${envScan.weather.tempC ?? '--'}°C • ${envScan.weather.condition}`
+              : scanningEnv
+              ? '🛰️ Scanning Live Weather & Hazards...'
+              : '🛰️ Open-Meteo Weather & Radar'}
+          </Text>
+          <Text style={styles.envHeroSubtitle} numberOfLines={2}>
+            {Array.isArray(envScan?.hazards) && envScan.hazards.length > 0
+              ? `⚠️ ${envScan.hazards.length} Alert: ${envScan.hazards[0].title}`
+              : `Open-Meteo • USGS Quakes • GDACS Floods${
+                  envScan?.weather?.elevationM != null ? ` • Elev ${envScan.weather.elevationM}m` : ''
+                }`}
+          </Text>
+        </View>
+        <View
+          style={[
+            styles.envStatusBadge,
+            envScan?.overallLevel === 'CRITICAL'
+              ? { backgroundColor: 'rgba(239,68,68,0.28)', borderColor: '#fca5a5' }
+              : Array.isArray(envScan?.hazards) && envScan.hazards.length > 0
+              ? { backgroundColor: 'rgba(245,158,11,0.28)', borderColor: '#fcd34d' }
+              : { backgroundColor: 'rgba(16,185,129,0.22)', borderColor: '#34d399' },
+          ]}
+        >
+          <Text style={styles.envStatusBadgeText}>
+            {Array.isArray(envScan?.hazards) && envScan.hazards.length > 0
+              ? `⚠️ ${envScan.hazards.length}`
+              : '✓ Safe'}
+          </Text>
+        </View>
+      </TouchableOpacity>
+
+      {/* 🤖 Ask Raksha AI Card (Same Size, Immediately Below Open-Meteo Button) */}
       <TouchableOpacity
         style={styles.aiAssistantCard}
         activeOpacity={0.88}
@@ -509,42 +600,21 @@ export default function DashboardScreen({ navigation }) {
       >
         <View style={styles.aiAssistantLeft}>
           <View style={styles.aiAssistantIconWrap}>
-            <Ionicons name="sparkles" size={24} color="#38bdf8" />
+            <Ionicons name="sparkles" size={28} color="#a78bfa" />
           </View>
           <View style={{ flex: 1 }}>
             <View style={styles.aiTitleRow}>
               <Text style={styles.aiAssistantTitle}>Ask Raksha AI</Text>
             </View>
-            <Text style={styles.aiAssistantDesc}>
+            <Text style={styles.aiAssistantDesc} numberOfLines={2}>
               Safety assessment, nearest police & hospitals, local attractions & emergency advice
             </Text>
           </View>
         </View>
         <View style={styles.aiAssistantAction}>
           <Text style={styles.aiAssistantActionText}>Chat</Text>
-          <Ionicons name="chevron-forward" size={16} color="#38bdf8" />
+          <Ionicons name="chevron-forward" size={16} color="#a78bfa" />
         </View>
-      </TouchableOpacity>
-
-      {/* Big Emergency SOS Banner Button */}
-      <TouchableOpacity
-        style={styles.sosButton}
-        activeOpacity={0.85}
-        onPress={() => {
-          try {
-            Vibration.vibrate(200);
-          } catch (_) {}
-          navigation.navigate('SosTab');
-        }}
-      >
-        <View style={styles.sosIconContainer}>
-          <Ionicons name="warning" size={32} color={Colors.white} />
-        </View>
-        <View style={styles.sosTextContainer}>
-          <Text style={styles.sosTitle}>EMERGENCY SOS</Text>
-          <Text style={styles.sosSubtitle}>Instant alert to police responders & control room</Text>
-        </View>
-        <Ionicons name="chevron-forward" size={24} color={Colors.white} />
       </TouchableOpacity>
 
       {/* Quick Action Navigation Grid (Web Parity: Navigate, My Trips, Contacts) */}
@@ -785,6 +855,147 @@ export default function DashboardScreen({ navigation }) {
       )}
 
       <View style={{ height: 25 }} />
+
+      {/* Open-Meteo Live Weather & Disaster Radar Modal */}
+      <Modal
+        visible={showEnvRadarModal}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setShowEnvRadarModal(false)}
+      >
+        <View style={styles.envModalBackdrop}>
+          <View style={styles.envModalSheet}>
+            <View style={styles.envModalHeader}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.envModalTitle}>🛰️ Live Disaster & Weather Radar</Text>
+                <Text style={styles.envModalSub}>
+                  Real-time telemetry from Open-Meteo, USGS, GDACS & NASA FIRMS
+                </Text>
+              </View>
+              <TouchableOpacity
+                style={styles.envModalCloseBtn}
+                onPress={() => setShowEnvRadarModal(false)}
+              >
+                <Ionicons name="close" size={20} color="#cbd5e1" />
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView showsVerticalScrollIndicator={false}>
+              <View style={styles.envModalSection}>
+                <Text style={styles.envSectionLabel}>LIVE WEATHER & LANDSLIDE TELEMETRY</Text>
+                <Text style={styles.envRowText}>
+                  🌡️ Temp: {envScan?.weather?.tempC ?? '--'}°C • 💧 Humidity: {envScan?.weather?.humidity ?? '--'}%
+                </Text>
+                <Text style={styles.envRowText}>
+                  🌧️ Rain Now: {envScan?.weather?.rainMm ?? 0} mm/hr • 24h Rain: {envScan?.weather?.rain24hMm ?? 0} mm
+                </Text>
+                <Text style={styles.envRowText}>
+                  💨 Wind Gusts: {envScan?.weather?.windGustsKmh ?? '--'} km/h • 👁️ Visibility:{' '}
+                  {envScan?.weather?.visibilityM != null ? `${(envScan.weather.visibilityM / 1000).toFixed(1)} km` : '--'}
+                </Text>
+                <Text style={styles.envRowText}>
+                  ⛰️ Elevation: {envScan?.weather?.elevationM ?? '--'} m • 🌱 Soil Moisture:{' '}
+                  {envScan?.weather?.soilMoisture ?? '--'}
+                </Text>
+              </View>
+
+              <View style={styles.envModalSection}>
+                <Text style={styles.envSectionLabel}>GLOBAL SENSOR FEEDS STATUS</Text>
+                <Text style={styles.envRowText}>
+                  🌋 USGS Earthquakes (300km): {envScan?.sources?.usgsQuakesNearby ?? 0} recent event(s)
+                </Text>
+                <Text style={styles.envRowText}>
+                  🌊 River Flood Status: {envScan?.sources?.openMeteoFlood || 'Normal'}
+                </Text>
+                <Text style={styles.envRowText}>
+                  🌀 GDACS Regional Disasters: {envScan?.sources?.gdacsDisastersNearby ?? 0} active
+                </Text>
+                <Text style={styles.envRowText}>
+                  🔥 Wildfire Detection: {envScan?.sources?.nasaFirms || 'Active Weather Scan'}
+                </Text>
+              </View>
+
+              {Array.isArray(envScan?.hazards) && envScan.hazards.length > 0 ? (
+                <View style={styles.envModalSection}>
+                  <Text style={styles.envSectionLabel}>ACTIVE DETECTED HAZARDS ({envScan.hazards.length})</Text>
+                  {envScan.hazards.map((hz) => (
+                    <View key={hz.id} style={styles.envHazardItem}>
+                      <Text style={{ color: hz.color || '#f59e0b', fontWeight: '800', fontSize: 13 }}>
+                        {hz.emoji} {hz.title}
+                      </Text>
+                      <Text style={{ color: '#cbd5e1', fontSize: 11.5, marginTop: 2 }}>{hz.message}</Text>
+                      <Text style={{ color: '#94a3b8', fontSize: 10.5, marginTop: 3 }}>Source: {hz.source}</Text>
+                    </View>
+                  ))}
+                </View>
+              ) : (
+                <View style={[styles.envModalSection, { borderColor: 'rgba(16,185,129,0.35)' }]}>
+                  <Text style={{ color: '#34d399', fontWeight: '800', fontSize: 13 }}>
+                    ✅ All 5 Environmental Feeds Clear Near Your Route
+                  </Text>
+                </View>
+              )}
+
+              <View style={styles.envModalSection}>
+                <Text style={styles.envSectionLabel}>TEST / DEMO HAZARD SIMULATOR (NON-DESTRUCTIVE)</Text>
+                <View style={styles.envChipsWrap}>
+                  {[
+                    { key: 'ghat_storm', label: '⛈️ Ghat Storm & Landslide' },
+                    { key: 'wildfire', label: '🔥 Wildfire Hotspot' },
+                    { key: 'earthquake', label: '🌋 Earthquake M4.8' },
+                    { key: 'flood', label: '🌊 Flood Surge' },
+                    { key: '', label: '🔄 Reset Live Feed' },
+                  ].map((sc) => (
+                    <TouchableOpacity
+                      key={sc.label}
+                      style={[
+                        styles.envDemoChip,
+                        envScan?.simulatedScenario === sc.key && sc.key !== '' && {
+                          backgroundColor: '#dc2626',
+                          borderColor: '#ef4444',
+                        },
+                      ]}
+                      onPress={() => fetchEnvironmentalHazards(currentCoords, sc.key)}
+                    >
+                      <Text
+                        style={[
+                          styles.envDemoChipText,
+                          envScan?.simulatedScenario === sc.key && sc.key !== '' && { color: '#fff' },
+                        ]}
+                      >
+                        {sc.label}
+                      </Text>
+                    </TouchableOpacity>
+                  ))}
+                </View>
+              </View>
+
+              <View style={{ flexDirection: 'row', gap: 10, marginTop: 4 }}>
+                <TouchableOpacity
+                  style={[styles.envRefreshBtn, { flex: 1 }]}
+                  onPress={() => fetchEnvironmentalHazards(currentCoords)}
+                  disabled={scanningEnv}
+                >
+                  {scanningEnv ? (
+                    <ActivityIndicator color="#fff" size="small" />
+                  ) : (
+                    <Text style={styles.envRefreshBtnText}>🛰️ Refresh Live Scan</Text>
+                  )}
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.envRefreshBtn, { backgroundColor: '#059669', paddingHorizontal: 16 }]}
+                  onPress={() => {
+                    setShowEnvRadarModal(false);
+                    navigation.navigate('MapTab');
+                  }}
+                >
+                  <Text style={styles.envRefreshBtnText}>🗺️ Safety Map</Text>
+                </TouchableOpacity>
+              </View>
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
     </ScrollView>
   );
 }
@@ -810,14 +1021,15 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     backgroundColor: 'rgba(15, 23, 42, 0.95)',
-    borderRadius: 14,
-    padding: 14,
+    borderRadius: 16,
+    padding: 16,
+    minHeight: 84,
     borderWidth: 1.5,
-    borderColor: '#38bdf8',
+    borderColor: '#8b5cf6',
     marginBottom: 16,
-    shadowColor: '#38bdf8',
+    shadowColor: '#8b5cf6',
     shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.25,
+    shadowOpacity: 0.28,
     shadowRadius: 8,
     elevation: 4,
   },
@@ -828,13 +1040,13 @@ const styles = StyleSheet.create({
     marginRight: 8,
   },
   aiAssistantIconWrap: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    backgroundColor: 'rgba(56, 189, 248, 0.15)',
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    backgroundColor: 'rgba(139, 92, 246, 0.18)',
     alignItems: 'center',
     justifyContent: 'center',
-    marginRight: 12,
+    marginRight: 14,
   },
   aiTitleRow: {
     flexDirection: 'row',
@@ -869,17 +1081,17 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 2,
-    backgroundColor: 'rgba(56, 189, 248, 0.1)',
+    backgroundColor: 'rgba(139, 92, 246, 0.14)',
     paddingHorizontal: 10,
     paddingVertical: 6,
     borderRadius: 12,
     borderWidth: 1,
-    borderColor: 'rgba(56, 189, 248, 0.3)',
+    borderColor: 'rgba(167, 139, 250, 0.4)',
   },
   aiAssistantActionText: {
     fontSize: 12,
     fontWeight: '700',
-    color: '#38bdf8',
+    color: '#c4b5fd',
   },
   phrasebookCard: {
     flexDirection: 'row',
@@ -1461,5 +1673,148 @@ const styles = StyleSheet.create({
     fontSize: 12,
     color: Colors.textSecondary,
     marginTop: 2,
+  },
+  envRadarHeroBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#0f172a',
+    borderRadius: 16,
+    padding: 16,
+    minHeight: 84,
+    borderWidth: 1.5,
+    borderColor: '#0ea5e9',
+    marginBottom: 14,
+    shadowColor: '#0ea5e9',
+    shadowOffset: { width: 0, height: 5 },
+    shadowOpacity: 0.3,
+    shadowRadius: 9,
+    elevation: 5,
+  },
+  envRadarIconContainer: {
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    backgroundColor: 'rgba(56, 189, 248, 0.16)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: 14,
+  },
+  envHeroTitle: {
+    fontSize: 16,
+    fontWeight: '900',
+    color: Colors.white,
+    letterSpacing: 0.3,
+  },
+  envHeroSubtitle: {
+    fontSize: 11.5,
+    color: '#cbd5e1',
+    marginTop: 2,
+    lineHeight: 15,
+  },
+  envStatusBadge: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 12,
+    borderWidth: 1,
+    marginLeft: 8,
+  },
+  envStatusBadgeText: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: '#ffffff',
+  },
+  envModalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.75)',
+    justifyContent: 'flex-end',
+  },
+  envModalSheet: {
+    backgroundColor: '#1e293b',
+    borderTopLeftRadius: 22,
+    borderTopRightRadius: 22,
+    padding: 20,
+    maxHeight: '88%',
+    borderWidth: 1,
+    borderColor: 'rgba(56,189,248,0.25)',
+  },
+  envModalHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 14,
+  },
+  envModalTitle: {
+    fontSize: 18,
+    fontWeight: '800',
+    color: '#ffffff',
+  },
+  envModalSub: {
+    fontSize: 11,
+    color: '#94a3b8',
+    marginTop: 2,
+  },
+  envModalCloseBtn: {
+    padding: 6,
+    borderRadius: 8,
+    backgroundColor: 'rgba(255,255,255,0.08)',
+  },
+  envModalSection: {
+    backgroundColor: 'rgba(15, 23, 42, 0.8)',
+    borderWidth: 1,
+    borderColor: 'rgba(148, 163, 184, 0.2)',
+    borderRadius: 12,
+    padding: 12,
+    marginBottom: 12,
+  },
+  envSectionLabel: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: '#94a3b8',
+    letterSpacing: 0.5,
+    marginBottom: 6,
+  },
+  envRowText: {
+    color: '#e2e8f0',
+    fontSize: 12.5,
+    lineHeight: 20,
+    fontWeight: '600',
+  },
+  envHazardItem: {
+    backgroundColor: 'rgba(239, 68, 68, 0.1)',
+    borderWidth: 1,
+    borderColor: 'rgba(239, 68, 68, 0.3)',
+    borderRadius: 8,
+    padding: 9,
+    marginTop: 6,
+  },
+  envChipsWrap: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  envDemoChip: {
+    backgroundColor: 'rgba(56, 189, 248, 0.12)',
+    borderWidth: 1,
+    borderColor: 'rgba(56, 189, 248, 0.35)',
+    borderRadius: 14,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  envDemoChipText: {
+    fontSize: 11,
+    color: '#38bdf8',
+    fontWeight: '700',
+  },
+  envRefreshBtn: {
+    backgroundColor: '#0284c7',
+    borderRadius: 10,
+    paddingVertical: 13,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  envRefreshBtnText: {
+    color: '#ffffff',
+    fontWeight: '800',
+    fontSize: 13,
   },
 });

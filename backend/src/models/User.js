@@ -31,6 +31,12 @@ const UserSchema = new mongoose.Schema({
     locationSharing: { type: Boolean, default: true },
     shareWithPolice: { type: Boolean, default: true }
   },
+  lastBattery: {
+    percent: { type: Number, default: null },
+    isCharging: { type: Boolean, default: false },
+    updatedAt: { type: Date, default: null }
+  },
+  pushTokens: [{ type: String }],
   createdAt: { type: Date, default: Date.now }
 });
 

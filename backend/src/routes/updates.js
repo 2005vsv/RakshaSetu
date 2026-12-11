@@ -4,20 +4,20 @@ const Announcement = require('../models/Announcement');
 
 // Current official release configuration
 const APP_RELEASE_CONFIG = {
-  latestVersion: '1.0.3',
-  latestVersionCode: 4,
+  latestVersion: '1.0.4',
+  latestVersionCode: 5,
   minSupportedVersion: '1.0.0',
-  title: 'RakshaSetu v1.0.3 Standalone APK',
-  releaseDate: 'November 2026',
+  title: 'RakshaSetu v1.0.4 Standalone APK',
+  releaseDate: 'December 2026',
   releaseNotes: [
-    '🎙️ Voice AI Chatbot: Instant voice-to-text with Gemini 3.5 Transcribe.',
-    '🗺️ Accurate Road Routing: True turn-by-turn road routes on the map (no straight lines).',
-    '🔍 Google Maps Autocomplete: Instant place suggestions with 100+ Indian cities.',
-    '📋 My Plans Trip Planner: Fixed useRef error and improved live search.',
-    '🛡️ Public Geofence & Safety Risk Zones: Real-time map safety visualization.'
+    '🔔 Background Real-Time Alerts: Wakes your phone for IoT disasters, geofence alerts & Police dispatch even when the app is closed.',
+    '🛰️ Live Weather & Multi-Source Disaster Radar: Open-Meteo storms/fog/ghat landslides, river floods, USGS earthquakes & wildfire radar.',
+    '🚦 Live Road Traffic, Crowd Jam Detection & Auto-Detour: Red/Amber/Green road coloring, Waze-style pins & Police approach ETA.',
+    '🛡️ Guardian Angel Live Shadow & Low Battery Beacon: No-app family live tracking link & automatic 4% battery distress beacon.',
+    '🗺️ Map Search, Saved Labels & Satellite View: Instant place search, saved safe spots, area safety check & manual WKT geofences.'
   ],
-  downloadUrl: 'https://github.com/2005vsv/RakshaSetu/releases/download/v1.0.3/RakshaSetu.apk',
-  releasePageUrl: 'https://github.com/2005vsv/RakshaSetu/releases/tag/v1.0.3',
+  downloadUrl: 'https://github.com/2005vsv/RakshaSetu/releases/download/v1.0.4/RakshaSetu.apk',
+  releasePageUrl: 'https://github.com/2005vsv/RakshaSetu/releases/tag/v1.0.4',
   forceUpdate: false,
 };
 

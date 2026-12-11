@@ -1,5 +1,11 @@
 
 const https = require('https');
+const {
+  getActiveRoadIncidents,
+  incidentToHazardPolygon,
+  colorRouteSegments,
+  evaluateCrowdSpeedDrop,
+} = require('../services/trafficService');
 
 /**
  * Fetch real-world road routing distance & duration via OpenStreetMap OSRM
@@ -1383,23 +1389,33 @@ router.get('/route', async (req, res) => {
       });
     }
 
-    // Query active danger, restricted, and risky geofence zones
+    // Query active danger, restricted, and risky geofence zones + live Waze/crowd road incidents
     let activeHazards = [];
+    let activeRoadIncidents = [];
     try {
-      activeHazards = await Zone.find({
-        is_active: { $ne: false },
-        zone_type: { $in: ['restricted', 'risky'] },
-      }).lean();
+      [activeHazards, activeRoadIncidents] = await Promise.all([
+        Zone.find({
+          is_active: { $ne: false },
+          zone_type: { $in: ['restricted', 'risky'] },
+        }).lean(),
+        getActiveRoadIncidents(),
+      ]);
     } catch (zErr) {
-      console.warn('Zone query for safe routing skipped:', zErr.message);
+      console.warn('Zone/traffic query for safe routing skipped:', zErr.message);
     }
+
+    const trafficObstacles = activeRoadIncidents
+      .filter((inc) => inc.severity === 'red')
+      .map(incidentToHazardPolygon);
+    const combinedObstacles = [...activeHazards, ...trafficObstacles];
 
     let routeData = await fetchRoadRoute(originLat, originLng, destLat, destLng, mode);
     let avoidedHazards = [];
+    let avoidedTrafficIncidents = [];
     let hazardAvoidanceActive = false;
 
-    // Evaluate route against active danger & restricted zones for Safe Route Recommendation
-    if (routeData && routeData.geometry && Array.isArray(routeData.geometry.coordinates) && activeHazards.length > 0) {
+    // Evaluate route against active danger zones AND red traffic/road incidents for Safe Route Recommendation
+    if (routeData && routeData.geometry && Array.isArray(routeData.geometry.coordinates) && combinedObstacles.length > 0) {
       const coords = routeData.geometry.coordinates; // [[lng, lat], ...]
       
       // Helper function to check if any route points or segment midpoints enter a zone
@@ -1415,7 +1431,7 @@ router.get('/route', async (req, res) => {
         return false;
       };
 
-      const intersected = activeHazards.filter((zone) => {
+      const intersected = combinedObstacles.filter((zone) => {
         if (!zone.geometry) return false;
         return routeTouchesZone(coords, zone.geometry);
       });
@@ -1454,9 +1470,9 @@ router.get('/route', async (req, res) => {
         candidateWaypoints.push([74.4950, 15.8380]); // Tilakwadi West bypass
         candidateWaypoints.push([74.5090, 15.8340]); // Congress Rd East
 
-        // Filter out waypoints that lie inside any active danger zone
+        // Filter out waypoints that lie inside any active danger zone or red incident
         const safeCandidates = candidateWaypoints.filter((wp) => {
-          return !activeHazards.some((z) => z.geometry && contains(wp, z.geometry));
+          return !combinedObstacles.some((z) => z.geometry && contains(wp, z.geometry));
         });
 
         // Test candidate safe routes in fast parallel batches of 4
@@ -1470,7 +1486,7 @@ router.get('/route', async (req, res) => {
               if (!detour || !detour.geometry || !Array.isArray(detour.geometry.coordinates)) {
                 return null;
               }
-              const entersAnyZone = activeHazards.some((z) => {
+              const entersAnyZone = combinedObstacles.some((z) => {
                 if (!z.geometry) return false;
                 return routeTouchesZone(detour.geometry.coordinates, z.geometry);
               });
@@ -1497,6 +1513,7 @@ router.get('/route', async (req, res) => {
           routeData = validDetourRoutes[0];
           hazardAvoidanceActive = true;
           avoidedHazards = intersected.map((z) => z.name || 'Restricted Hazard Area');
+          avoidedTrafficIncidents = intersected.filter((z) => z.isTrafficIncident).map((z) => z.name);
         } else {
           // Safety Fallback: Under NO circumstance allow direct route to pass through risk zone!
           // Force routing through the widest perimeter bypass
@@ -1506,6 +1523,7 @@ router.get('/route', async (req, res) => {
             routeData = fallbackDetour;
             hazardAvoidanceActive = true;
             avoidedHazards = intersected.map((z) => z.name || 'Restricted Hazard Area');
+            avoidedTrafficIncidents = intersected.filter((z) => z.isTrafficIncident).map((z) => z.name);
           }
         }
       }
@@ -1525,9 +1543,17 @@ router.get('/route', async (req, res) => {
       : '🛡️ Verified Safe Route: Path is 100% verified clear of restricted danger zones.';
 
     if (routeData) {
+      const segmentSeverities = colorRouteSegments(
+        routeData.geometry?.coordinates || [],
+        activeHazards,
+        activeRoadIncidents
+      );
       return res.status(200).json({
         success: true,
         ...routeData,
+        segmentSeverities,
+        activeRoadIncidents,
+        avoidedTrafficIncidents,
         isSafeRoute: true,
         safetyScore,
         hazardAvoidanceActive,
@@ -1594,6 +1620,49 @@ router.get('/route', async (req, res) => {
   }
 });
 
+router.post('/battery', auth, async (req, res) => {
+  try {
+    const raw = Number(req.body?.batteryPercent);
+    if (!Number.isFinite(raw)) {
+      return res.status(400).json({ success: false, message: 'batteryPercent is required' });
+    }
+    const percent = Math.max(0, Math.min(100, Math.round(raw)));
+    const isCharging = Boolean(req.body?.isCharging);
+
+    await User.updateOne(
+      { _id: req.user.id },
+      {
+        $set: {
+          'lastBattery.percent': percent,
+          'lastBattery.isCharging': isCharging,
+          'lastBattery.updatedAt': new Date(),
+        },
+      }
+    );
+
+    const io = req.app.get('io');
+    if (io) {
+      const Trip = require('../models/Trip');
+      const activeShadows = await Trip.find({
+        user: req.user.id,
+        shadowActive: true,
+        status: { $ne: 'completed' },
+      })
+        .select('shadowToken')
+        .lean();
+      for (const t of activeShadows) {
+        if (t.shadowToken) {
+          io.to(`shadow:${t.shadowToken}`).emit('shadow:update', { batteryPercent: percent, isCharging });
+        }
+      }
+    }
+
+    return res.json({ success: true, batteryPercent: percent, isCharging });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+});
+
 // Update current user location (Mobile & Web Parity)
 router.post(['/', '/update'], auth, async (req, res) => {
   try {
@@ -1616,24 +1685,68 @@ router.post(['/', '/update'], auth, async (req, res) => {
       updateData['currentLocation.address'] = address;
     }
 
+    const rawBat = req.body.batteryPercent;
+    const batteryPercent =
+      rawBat !== undefined && rawBat !== null && Number.isFinite(Number(rawBat))
+        ? Math.max(0, Math.min(100, Math.round(Number(rawBat))))
+        : null;
+    if (batteryPercent !== null) {
+      updateData['lastBattery.percent'] = batteryPercent;
+      updateData['lastBattery.isCharging'] = Boolean(req.body.isCharging);
+      updateData['lastBattery.updatedAt'] = new Date();
+    }
+
     const user = await User.findByIdAndUpdate(
       req.user.id,
       { $set: updateData },
       { new: true }
     ).select('-password');
 
+    const accuracyVal = Number.isFinite(Number(req.body.accuracy)) ? Number(req.body.accuracy) : null;
+    const speedVal = Number.isFinite(Number(req.body.speed)) ? Number(req.body.speed) : null;
+    const nowTime = new Date();
+
     // 1. Record in Location collection for historical breadcrumb trail
     Location.create({
       user: req.user.id,
       latitude: parseFloat(latitude),
       longitude: parseFloat(longitude),
-      speed: Number.isFinite(Number(req.body.speed)) ? Number(req.body.speed) : null,
-      accuracy: Number.isFinite(Number(req.body.accuracy)) ? Number(req.body.accuracy) : null,
-      recordedAt: new Date(),
+      speed: speedVal,
+      accuracy: accuracyVal,
+      recordedAt: nowTime,
     }).catch(() => {});
 
     // 2. Evaluate movement patterns using combined Geofencing & AI Isolation Forest
     const io = req.app.get('io');
+    if (io) {
+      const payload = {
+        userId: String(req.user.id),
+        userName: user?.name || '',
+        digitalId: user?.digitalId || '',
+        latitude: parseFloat(latitude),
+        longitude: parseFloat(longitude),
+        accuracy: accuracyVal,
+        speed: speedVal,
+        batteryPercent: batteryPercent ?? user?.lastBattery?.percent ?? null,
+        isCharging: req.body.isCharging != null ? Boolean(req.body.isCharging) : Boolean(user?.lastBattery?.isCharging),
+        recordedAt: nowTime.toISOString(),
+      };
+      io.emit('location:update', payload);
+
+      // Push live telemetry directly to any active Guardian Angel family viewers
+      const Trip = require('../models/Trip');
+      Trip.find({ user: req.user.id, shadowActive: true, status: { $ne: 'completed' } })
+        .select('shadowToken')
+        .lean()
+        .then((trips) => {
+          for (const t of trips) {
+            if (t.shadowToken) {
+              io.to(`shadow:${t.shadowToken}`).emit('shadow:update', payload);
+            }
+          }
+        })
+        .catch(() => {});
+    }
     anomalyDetectionService.evaluateMovement({
       user,
       latitude: parseFloat(latitude),
@@ -1641,6 +1754,15 @@ router.post(['/', '/update'], auth, async (req, res) => {
       speed: Number(req.body.speed || 0),
       io,
     }).catch((err) => console.warn('Movement anomaly evaluation note:', err.message));
+
+    evaluateCrowdSpeedDrop({
+      userId: req.user.id,
+      userName: user?.name || '',
+      latitude: parseFloat(latitude),
+      longitude: parseFloat(longitude),
+      speedMps: speedVal,
+      io,
+    }).catch(() => {});
 
     res.json({
       success: true,

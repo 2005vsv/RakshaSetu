@@ -1,6 +1,6 @@
 import { Linking, Vibration, Alert, Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import apiClient from './apiClient';
+import apiClient, { getStoredUser } from './apiClient';
 import { API_ENDPOINTS } from '../config/api';
 import locationService from './locationService';
 
@@ -27,8 +27,13 @@ class EmergencyService {
       }
     }
 
+    const storedUser = await getStoredUser().catch(() => null);
     const payload = {
       message: note,
+      touristId: storedUser?._id || storedUser?.id || undefined,
+      touristName: storedUser?.name || undefined,
+      email: storedUser?.email || undefined,
+      digitalId: storedUser?.digitalId || undefined,
       location: coords
         ? {
             latitude: coords.latitude,

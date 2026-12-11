@@ -30,6 +30,7 @@ module.exports = async (req, res, next) => {
   const token = bearer || cookies.safevoyage_session;
   const isAdminPortal = req.headers["x-portal"] === "admin" || req.headers["x-portal-role"] === "admin";
   const isPolicePortal = req.headers["x-portal"] === "police" || req.headers["x-portal-role"] === "police";
+  const isTouristPortal = req.headers["x-portal"] === "tourist" || req.headers["x-portal-role"] === "tourist";
 
   if (!token) {
     if (isPolicePortal) {
@@ -51,7 +52,7 @@ module.exports = async (req, res, next) => {
       } catch (_) {}
     }
 
-    if (isAdminPortal || process.env.NODE_ENV !== "production") {
+    if ((isAdminPortal || (process.env.NODE_ENV !== "production" && !isTouristPortal))) {
       try {
         const demo = await getDemoAdmin();
         if (demo) {
@@ -68,7 +69,7 @@ module.exports = async (req, res, next) => {
     req.user = payload;
     const user = await User.findById(payload.id).select("role adminRole accountStatus sessionVersion name email");
     if (!user || user.accountStatus !== "active") {
-      if (isAdminPortal || process.env.NODE_ENV !== "production") {
+      if (isAdminPortal || (process.env.NODE_ENV !== "production" && !isTouristPortal)) {
         const demo = await getDemoAdmin();
         if (demo) {
           req.user = { id: String(demo._id), role: "admin", adminRole: "super_admin", email: demo.email, name: demo.name };
@@ -95,7 +96,7 @@ module.exports = async (req, res, next) => {
 
     next();
   } catch (err) {
-    if (isAdminPortal || process.env.NODE_ENV !== "production") {
+    if ((isAdminPortal || (process.env.NODE_ENV !== "production" && !isTouristPortal))) {
       try {
         const demo = await getDemoAdmin();
         if (demo) {

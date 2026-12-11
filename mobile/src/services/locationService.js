@@ -3,11 +3,38 @@ import { Platform } from 'react-native';
 import apiClient from './apiClient';
 import { API_ENDPOINTS } from '../config/api';
 
+function getGpsDistanceMeters(lat1, lng1, lat2, lng2) {
+  const nLat1 = Number(lat1);
+  const nLng1 = Number(lng1);
+  const nLat2 = Number(lat2);
+  const nLng2 = Number(lng2);
+  if (
+    !Number.isFinite(nLat1) ||
+    !Number.isFinite(nLng1) ||
+    !Number.isFinite(nLat2) ||
+    !Number.isFinite(nLng2)
+  ) {
+    return Infinity;
+  }
+  const R = 6371000;
+  const dLat = ((nLat2 - nLat1) * Math.PI) / 180;
+  const dLng = ((nLng2 - nLng1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos((nLat1 * Math.PI) / 180) *
+    Math.cos((nLat2 * Math.PI) / 180) *
+    Math.sin(dLng / 2) *
+    Math.sin(dLng / 2);
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
 class LocationService {
   constructor() {
     this.watcher = null;
+    this.syncTimer = null;
     this.isTracking = false;
     this.lastLocation = null;
+    this.lastSyncedLocation = null;
     this.onGeofenceWarning = null;
     this.listeners = new Set();
   }
@@ -23,7 +50,7 @@ class LocationService {
       if (this.lastLocation) {
         try {
           callback(this.lastLocation);
-        } catch (_) {}
+        } catch (_) { }
       }
     }
 
@@ -71,9 +98,9 @@ class LocationService {
         try {
           const provider = await Location.getProviderStatusAsync();
           if (!provider.locationServicesEnabled) {
-            await Location.enableNetworkProviderAsync().catch(() => {});
+            await Location.enableNetworkProviderAsync().catch(() => { });
           }
-        } catch (_) {}
+        } catch (_) { }
       }
 
       return { granted: true, background: false };
@@ -121,7 +148,7 @@ class LocationService {
             return last.coords;
           }
         }
-      } catch (_) {}
+      } catch (_) { }
       return null;
     }
   }
@@ -139,13 +166,27 @@ class LocationService {
         ? Math.round(Number(coords.speed))
         : null;
 
+      let batSnap = null;
+      try {
+        batSnap = require('./batteryMonitorService').batteryMonitorService?.lastSnapshot || null;
+      } catch (_) {}
+
       const response = await apiClient.post(API_ENDPOINTS.LOCATIONS, {
         latitude: Number(coords.latitude),
         longitude: Number(coords.longitude),
         accuracy,
         speed,
+        ...(typeof batSnap?.percent === 'number'
+          ? { batteryPercent: batSnap.percent, isCharging: Boolean(batSnap.isCharging) }
+          : {}),
         recordedAt: new Date().toISOString(),
       });
+
+      this.lastSyncedLocation = {
+        latitude: Number(coords.latitude),
+        longitude: Number(coords.longitude),
+        accuracy,
+      };
 
       // The backend returns { point, alerts: warnings } if a geofence danger zone was breached
       const warnings = response.data?.alerts || response.data?.warnings || [];
@@ -160,11 +201,11 @@ class LocationService {
     }
   }
 
-  async startTracking(callback, intervalMs = 2000) {
+  async startTracking(callback, intervalMs = 4000) {
     if (typeof callback === 'function') {
       this.listeners.add(callback);
       if (this.lastLocation) {
-        try { callback(this.lastLocation); } catch (_) {}
+        try { callback(this.lastLocation); } catch (_) { }
       }
     }
 
@@ -181,24 +222,73 @@ class LocationService {
       this.watcher = await Location.watchPositionAsync(
         {
           accuracy: Location.Accuracy?.BestForNavigation ?? Location.Accuracy?.Highest ?? 6,
-          timeInterval: intervalMs,
-          distanceInterval: 1, // update every 1 meter of movement
+          timeInterval: Math.max(4000, Number(intervalMs) || 4000),
+          distanceInterval: 10, // Only emit after moving at least 10m to prevent stationary jitter
           mayShowUserSettingsDialog: true,
         },
         async (location) => {
           if (location?.coords) {
-            this.lastLocation = location.coords;
+            const next = location.coords;
+            const prev = this.lastLocation;
+
+            if (prev) {
+              const prevAcc = Number(prev.accuracy) || 25;
+              const nextAcc = Number(next.accuracy) || 25;
+              const movedMeters = getGpsDistanceMeters(
+                prev.latitude,
+                prev.longitude,
+                next.latitude,
+                next.longitude
+              );
+              const speedMps = Number.isFinite(Number(next.speed)) ? Math.max(0, Number(next.speed)) : 0;
+
+              // Drop noisy Wi-Fi / cell-tower bounces whenever we already have a sharp GPS lock
+              if (prevAcc <= 22 && nextAcc > 32) {
+                return;
+              }
+              // Drop sudden impossible teleport spikes (>150m jump with <1m/s speed and coarse accuracy)
+              if (movedMeters > 150 && nextAcc > 25 && speedMps < 1.5) {
+                return;
+              }
+
+              // Keep pin steady when stationary, but allow accuracy improvements (e.g. 36m -> 15m -> 5m)
+              const minMoveThreshold = Math.max(10, Math.min(nextAcc * 0.7, 20));
+              const betterAccuracyFix = nextAcc <= prevAcc - 3 && prevAcc > 8;
+              if (movedMeters < minMoveThreshold && speedMps < 1.0 && !betterAccuracyFix) {
+                return;
+              }
+            }
+
+            this.lastLocation = next;
             for (const listener of this.listeners) {
               try {
-                listener(location.coords);
+                listener(next);
               } catch (err) {
                 console.warn('Location listener error:', err);
               }
             }
-            await this.syncLocationToServer(location.coords);
+            await this.syncLocationToServer(next);
           }
         }
       );
+
+      // Heartbeat retry: ensure Admin always matches latest phone coordinates even after brief network drops
+      if (this.syncTimer) clearInterval(this.syncTimer);
+      this.syncTimer = setInterval(() => {
+        if (!this.lastLocation) return;
+        const synced = this.lastSyncedLocation;
+        const dist = synced
+          ? getGpsDistanceMeters(
+            synced.latitude,
+            synced.longitude,
+            this.lastLocation.latitude,
+            this.lastLocation.longitude
+          )
+          : Infinity;
+        if (dist >= 3) {
+          this.syncLocationToServer(this.lastLocation).catch(() => { });
+        }
+      }, 6000);
     } catch (e) {
       console.warn('Failed to start watchPosition:', e.message);
       this.isTracking = false;
@@ -207,10 +297,14 @@ class LocationService {
 
   stopTracking() {
     try {
+      if (this.syncTimer) {
+        clearInterval(this.syncTimer);
+        this.syncTimer = null;
+      }
       if (this.watcher && typeof this.watcher.remove === 'function') {
         this.watcher.remove();
       }
-    } catch (_) {}
+    } catch (_) { }
     this.watcher = null;
     this.isTracking = false;
   }

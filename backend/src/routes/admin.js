@@ -287,6 +287,14 @@ router.post("/announcements", async (req, res) => {
     const announcement = await Announcement.create({ title, body, severity, author: req.user.id });
     await audit(req, "announcement.published", "announcement", announcement._id, { severity });
     req.app.get("io")?.emit("announcement:published", { announcement: announcement.toObject() });
+    req.app.get("io")?.emit("announcement:new", { title: announcement.title, content: announcement.body, severity: announcement.severity });
+    const { sendPushToAllTourists } = require("../services/pushService");
+    sendPushToAllTourists({
+      title: `📢 ${announcement.title}`,
+      body: announcement.body,
+      data: { screen: "Alerts" },
+      isEmergency: announcement.severity === "urgent",
+    }).catch(() => {});
     res.status(201).json(announcement);
   } catch { res.status(500).json({ error: "Could not publish announcement" }); }
 });

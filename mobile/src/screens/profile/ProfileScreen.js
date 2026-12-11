@@ -18,6 +18,7 @@ import Colors from '../../theme/colors';
 import { getStoredBaseUrl, setStoredBaseUrl } from '../../services/apiClient';
 import { PUBLIC_TUNNEL_URL, USE_TUNNEL } from '../../config/api';
 import emergencyService from '../../services/emergencyService';
+import batteryMonitorService, { LOW_BATTERY_THRESHOLD_PERCENT } from '../../services/batteryMonitorService';
 import updateService, { CURRENT_APP_VERSION } from '../../services/updateService';
 
 export default function ProfileScreen({ navigation }) {
@@ -45,6 +46,19 @@ export default function ProfileScreen({ navigation }) {
   const [contactRelation, setContactRelation] = useState('');
   const [serverUrl, setServerUrl] = useState(USE_TUNNEL && PUBLIC_TUNNEL_URL ? PUBLIC_TUNNEL_URL : '');
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [batterySnap, setBatterySnap] = useState({
+    percent: null,
+    isCharging: false,
+    armed: true,
+    beaconSentForEpisode: false,
+  });
+  const [testingBatteryBeacon, setTestingBatteryBeacon] = useState(false);
+
+  useEffect(() => {
+    const unsub = batteryMonitorService.subscribe((snap) => setBatterySnap(snap));
+    batteryMonitorService.refreshSnapshot().catch(() => {});
+    return unsub;
+  }, []);
 
   useEffect(() => {
     getStoredBaseUrl().then((url) => {
@@ -152,6 +166,24 @@ export default function ProfileScreen({ navigation }) {
       Alert.alert('Update Check', 'Could not reach update server. Check your internet connection.');
     } finally {
       setCheckingUpdate(false);
+    }
+  };
+
+  const handleTestLowBatteryBeacon = async () => {
+    setTestingBatteryBeacon(true);
+    try {
+      const res = await batteryMonitorService.triggerLowBatteryBeacon({
+        batteryPercent: 4,
+        isSimulation: true,
+      });
+      Alert.alert(
+        '🔋 Final Position Beacon Sent',
+        `${res.message}\n\nAdmin Alert Centre & ${res.contactsNotified || 0} emergency contact(s) notified.`
+      );
+    } catch (e) {
+      Alert.alert('Beacon Failed', e.message || 'Could not transmit low battery beacon.');
+    } finally {
+      setTestingBatteryBeacon(false);
     }
   };
 
@@ -344,6 +376,48 @@ export default function ProfileScreen({ navigation }) {
         />
         <TouchableOpacity style={styles.saveServerBtn} onPress={handleSaveServerUrl}>
           <Text style={styles.saveServerText}>Update API Host</Text>
+        </TouchableOpacity>
+      </View>
+
+      {/* Battery Dying Final Position Beacon */}
+      <Text style={styles.sectionTitle}>Low Battery Protection</Text>
+      <View style={styles.card}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
+          <View style={{ flex: 1, paddingRight: 10 }}>
+            <Text style={styles.contactName}>
+              🔋 Auto Final Position Beacon ({LOW_BATTERY_THRESHOLD_PERCENT}% or lower)
+            </Text>
+            <Text style={styles.contactPhone}>
+              {batterySnap.percent != null
+                ? `Current Battery: ${batterySnap.percent}%${batterySnap.isCharging ? ' ⚡ Charging' : ''}`
+                : 'Monitoring phone battery in background'}
+            </Text>
+          </View>
+          <View
+            style={[
+              styles.batteryStatusPill,
+              batterySnap.beaconSentForEpisode ? styles.batteryPillSent : styles.batteryPillArmed,
+            ]}
+          >
+            <Text style={styles.batteryStatusPillText}>
+              {batterySnap.beaconSentForEpisode ? 'Sent' : 'Armed'}
+            </Text>
+          </View>
+        </View>
+        <Text style={styles.serverDesc}>
+          When battery drops to {LOW_BATTERY_THRESHOLD_PERCENT}% or below, RakshaSetu automatically sends your Google Maps link and current zone status to Admin and Emergency Contacts.
+        </Text>
+        <TouchableOpacity
+          style={styles.batteryTestBtn}
+          onPress={handleTestLowBatteryBeacon}
+          disabled={testingBatteryBeacon}
+          activeOpacity={0.8}
+        >
+          {testingBatteryBeacon ? (
+            <ActivityIndicator size="small" color="#ffffff" />
+          ) : (
+            <Text style={styles.batteryTestBtnText}>🔋 Simulate 4% Low Battery Beacon</Text>
+          )}
         </TouchableOpacity>
       </View>
 
@@ -669,6 +743,36 @@ const styles = StyleSheet.create({
     borderRadius: 8,
   },
   checkUpdateBtnText: {
+    color: '#ffffff',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  batteryStatusPill: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 12,
+    borderWidth: 1,
+  },
+  batteryPillArmed: {
+    backgroundColor: 'rgba(16, 185, 129, 0.14)',
+    borderColor: 'rgba(16, 185, 129, 0.4)',
+  },
+  batteryPillSent: {
+    backgroundColor: 'rgba(245, 158, 11, 0.14)',
+    borderColor: 'rgba(245, 158, 11, 0.45)',
+  },
+  batteryStatusPillText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: Colors.text,
+  },
+  batteryTestBtn: {
+    backgroundColor: '#d97706',
+    paddingVertical: 10,
+    borderRadius: 8,
+    alignItems: 'center',
+  },
+  batteryTestBtnText: {
     color: '#ffffff',
     fontSize: 12,
     fontWeight: '700',

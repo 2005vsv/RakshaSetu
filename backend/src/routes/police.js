@@ -7,6 +7,7 @@ const Incident = require("../models/Incident");
 const Efir = require("../models/Efir");
 const Alert = require("../models/Alert");
 const authMiddleware = require("../middleware/auth");
+const responderTrackerService = require("../services/responderTrackerService");
 
 const secret = () => process.env.JWT_SECRET || "devsecret";
 
@@ -436,7 +437,15 @@ router.post("/assignments/:id/confirm", authMiddleware, async (req, res) => {
     if (incident.tourist?._id) {
       io?.to(`user:${incident.tourist._id}`).emit("incident:updated", payload);
       io?.to(`user:${incident.tourist._id}`).emit("police:confirmed", payload);
+      const { sendPushToUsers } = require("../services/pushService");
+      sendPushToUsers([incident.tourist._id], {
+        title: "🚓 Police Response Confirmed!",
+        body: `${officerName} (${policeStation}) confirmed response and is en route (~${etaMinutes} min).`,
+        data: { screen: "Sos", incidentId: String(incident._id) },
+        isEmergency: true,
+      }).catch(() => {});
     }
+    responderTrackerService.initDispatchForIncident(io, incident, officer);
 
     res.json({
       success: true,
@@ -506,6 +515,22 @@ router.post("/assignments/:id/arrived", authMiddleware, async (req, res) => {
     io?.to("police").emit("incident:updated", payload);
     if (incident.tourist?._id) {
       io?.to(`user:${incident.tourist._id}`).emit("incident:updated", payload);
+      const { sendPushToUsers } = require("../services/pushService");
+      sendPushToUsers([incident.tourist._id], {
+        title: "✅ SOS Incident Resolved",
+        body: "Authorities have marked your emergency case as safely resolved.",
+        data: { screen: "Sos", incidentId: String(incident._id) },
+        isEmergency: false,
+      }).catch(() => {});
+    }
+    if (Number.isFinite(Number(incident.location?.latitude))) {
+      responderTrackerService.updateOfficerPosition(
+        io,
+        incident,
+        Number(incident.location.latitude) + 0.0002,
+        Number(incident.location.longitude) + 0.0002,
+        { officerId, officerName, arrived: true }
+      );
     }
 
     res.json({
@@ -589,7 +614,15 @@ router.post("/assignments/:id/resolve", authMiddleware, async (req, res) => {
     io?.to("police").emit("incident:updated", payload);
     if (incident.tourist?._id) {
       io?.to(`user:${incident.tourist._id}`).emit("incident:updated", payload);
+      const { sendPushToUsers } = require("../services/pushService");
+      sendPushToUsers([incident.tourist._id], {
+        title: "✅ SOS Incident Resolved",
+        body: "Authorities have marked your emergency case as safely resolved.",
+        data: { screen: "Sos", incidentId: String(incident._id) },
+        isEmergency: false,
+      }).catch(() => {});
     }
+    responderTrackerService.clearTracker(incidentId);
 
     res.json({
       success: true,
@@ -599,6 +632,40 @@ router.post("/assignments/:id/resolve", authMiddleware, async (req, res) => {
   } catch (err) {
     console.error("Police resolve error:", err);
     res.status(500).json({ error: "Could not resolve incident" });
+  }
+});
+
+/**
+ * POST /police/location
+ * Live GPS stream from responding police officer -> updates approaching patrol tracker on Tourist's Safety Map
+ */
+router.post("/location", authMiddleware, async (req, res) => {
+  try {
+    const lat = Number(req.body?.latitude);
+    const lng = Number(req.body?.longitude);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+      return res.status(400).json({ error: "Valid latitude and longitude required" });
+    }
+    const officer = await User.findById(req.user.id).select("name policeBadge policeStation phone");
+    const activeCases = await Incident.find({
+      status: { $in: ["assigned", "responding"] },
+      $or: [{ assignedTo: req.user.id }, { "assignedPolice.officer": req.user.id }],
+    });
+
+    const io = req.app.get("io");
+    const trackers = activeCases.map((inc) =>
+      responderTrackerService.updateOfficerPosition(io, inc, lat, lng, {
+        officerId: String(req.user.id),
+        officerName: officer?.name || "Police Patrol",
+        badge: officer?.policeBadge || "PCR",
+        station: officer?.policeStation || "Police Station",
+        phone: officer?.phone || "112",
+      })
+    );
+
+    return res.json({ success: true, updatedCount: trackers.length, trackers });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
   }
 });
 

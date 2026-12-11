@@ -1,13 +1,46 @@
 const router = require("express").Router();
+const jwt = require("jsonwebtoken");
 const Zone = require("../models/Zone");
+const User = require("../models/User");
 const auth = require("../middleware/auth");
 const { validateGeometry, parseWkt } = require("../utils/polygon");
 const AuditLog = require("../models/AuditLog");
+const { sendPushToAllTourists } = require("../services/pushService");
 
-// Public read endpoint for geofences (safety risk zones must be visible to all tourists)
+// Public/Scoped read endpoint for geofences:
+// - Admins/Police see all matching zones
+// - Tourists see global zones (targetUser: null) + zones specifically targeted to them
 router.get("/", async (req, res) => {
   try {
     const filter = req.query.only_active === "false" ? {} : { is_active: true };
+    const portal = String(req.headers["x-portal"] || "").toLowerCase();
+    const isAdminOrPolicePortal = portal === "admin" || portal === "police";
+
+    let callerId = null;
+    let callerRole = null;
+
+    const authHeader = String(req.headers.authorization || "");
+    const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+    if (bearer) {
+      try {
+        const decoded = jwt.verify(bearer, process.env.JWT_SECRET || "devsecret");
+        if (decoded?.id) {
+          const u = await User.findById(decoded.id).select("role").lean();
+          callerId = String(decoded.id);
+          callerRole = u?.role || decoded.role || null;
+        }
+      } catch (_) {}
+    }
+
+    const isPrivileged = isAdminOrPolicePortal || callerRole === "admin" || callerRole === "police";
+    if (!isPrivileged) {
+      filter.$or = [
+        { targetUser: null },
+        { targetUser: { $exists: false } },
+        ...(callerId ? [{ targetUser: callerId }] : []),
+      ];
+    }
+
     res.json({ zones: await Zone.find(filter).sort({ createdAt: -1 }).lean() });
   } catch {
     res.status(500).json({ error: "Could not load geofences" });
@@ -42,6 +75,12 @@ router.post("/", async (req, res) => {
     }
     req.app.get("io")?.emit("geofence:created", zone);
     req.app.get("io")?.emit("zone:created", zone);
+    sendPushToAllTourists({
+      title: "⚠️ New Risk Zone Created",
+      body: `Admin created "${zone.name}". Avoid entering this perimeter.`,
+      data: { screen: "Map", zoneId: String(zone._id) },
+      isEmergency: zone.zone_type === "restricted",
+    }).catch(() => {});
     res.status(201).json(zone);
   } catch {
     res.status(500).json({ error: "Could not save geofence in MongoDB" });

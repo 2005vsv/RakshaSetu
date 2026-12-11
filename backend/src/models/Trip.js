@@ -9,7 +9,20 @@ const TripSchema = new mongoose.Schema({
   modeOfTravel: { type: String, default: "other" },
   description: { type: String, default: "" },
   additionalDestinations: [{ type: String, trim: true }],
-  status: { type: String, enum: ["planned", "active", "completed"], default: "active" }
+  status: { type: String, enum: ["planned", "active", "completed"], default: "active" },
+  startCoords: {
+    latitude: { type: Number, default: null },
+    longitude: { type: Number, default: null }
+  },
+  destCoords: {
+    latitude: { type: Number, default: null },
+    longitude: { type: Number, default: null }
+  },
+  shadowToken: { type: String, index: true, sparse: true, default: null },
+  shadowEncryptedPayload: { type: String, default: "" },
+  shadowActive: { type: Boolean, default: false },
+  shadowExpiresAt: { type: Date, default: null },
+  shadowCreatedAt: { type: Date, default: null }
 }, { timestamps: true });
 
 module.exports = mongoose.model("Trip", TripSchema);

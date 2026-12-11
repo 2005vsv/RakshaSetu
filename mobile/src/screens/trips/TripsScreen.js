@@ -18,6 +18,7 @@ import Colors from '../../theme/colors';
 import apiClient from '../../services/apiClient';
 import { API_ENDPOINTS } from '../../config/api';
 import geocodingService, { POPULAR_INDIAN_DESTINATIONS } from '../../services/geocodingService';
+import { shareTripShadow, promptShadowLinkActions } from '../../services/tripShadowHelper';
 
 const travelModes = [
   { key: 'car', label: 'Car', icon: 'car-outline' },
@@ -251,6 +252,28 @@ export default function TripsScreen({ navigation }) {
     }
   };
 
+  const handleShareTripShadow = async (trip) => {
+    const tripId = trip?._id || trip?.id;
+    if (!tripId) return;
+    setBusyTripId(tripId);
+    try {
+      const res = await shareTripShadow(trip);
+      if (res?.trip) {
+        setTrips((prev) =>
+          prev.map((t) => (t._id === tripId || t.id === tripId ? { ...t, ...res.trip } : t))
+        );
+      }
+      promptShadowLinkActions(
+        res.shareUrl,
+        `${trip.startPoint ? `${trip.startPoint} ➔ ` : ''}${trip.destination}`
+      );
+    } catch (e) {
+      Alert.alert('Shadow Link Error', e.message || 'Could not create live shadow link.');
+    } finally {
+      setBusyTripId(null);
+    }
+  };
+
   // Filter & Search Logic
   const safeTrips = Array.isArray(trips) ? trips : [];
   const filteredTrips = safeTrips.filter((t) => {
@@ -448,6 +471,20 @@ export default function TripsScreen({ navigation }) {
                     <Text style={styles.actionBtnSecondaryText}>Track Journey</Text>
                   </TouchableOpacity>
                 </View>
+
+                {statusStr !== 'completed' && (
+                  <TouchableOpacity
+                    style={styles.shadowShareBtn}
+                    onPress={() => handleShareTripShadow(trip)}
+                    disabled={isBusy}
+                    activeOpacity={0.85}
+                  >
+                    <Ionicons name="shield-checkmark-outline" size={15} color="#e0f2fe" style={{ marginRight: 6 }} />
+                    <Text style={styles.shadowShareBtnText}>
+                      {trip?.shadowActive ? '🛡️ Reshare Trip Shadow Link' : '🛡️ Share Trip Shadow (No App)'}
+                    </Text>
+                  </TouchableOpacity>
+                )}
               </View>
             );
           })
@@ -918,6 +955,22 @@ const styles = StyleSheet.create({
   actionBtnSecondaryText: {
     color: Colors.text,
     fontWeight: '600',
+    fontSize: 12,
+  },
+  shadowShareBtn: {
+    marginTop: 8,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#0369a1',
+    borderWidth: 1,
+    borderColor: 'rgba(56, 189, 248, 0.45)',
+    paddingVertical: 9,
+    borderRadius: 8,
+  },
+  shadowShareBtnText: {
+    color: '#e0f2fe',
+    fontWeight: '700',
     fontSize: 12,
   },
   modalOverlay: {

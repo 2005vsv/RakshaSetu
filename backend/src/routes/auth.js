@@ -292,6 +292,21 @@ router.post("/reset-password", authAttempts, async (req, res) => {
 
 router.get("/demo-status", (_req, res) => res.json({ enabled: demosEnabled() }));
 
+router.post("/push-token", require("../middleware/auth"), async (req, res) => {
+  try {
+    const token = String(req.body?.token || "").trim();
+    if (!token || token.length > 300) {
+      return res.status(400).json({ error: "Valid push token is required" });
+    }
+    await User.findByIdAndUpdate(req.user.id, {
+      $addToSet: { pushTokens: token },
+    });
+    res.json({ success: true });
+  } catch {
+    res.status(500).json({ error: "Could not store push token" });
+  }
+});
+
 router.post("/logout", (_req, res) => {
   const secure = process.env.NODE_ENV === "production" ? "; Secure" : "";
   res.setHeader("Set-Cookie", `safevoyage_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secure}`);

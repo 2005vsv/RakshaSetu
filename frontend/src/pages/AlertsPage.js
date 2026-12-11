@@ -5,7 +5,7 @@ import { nodeApi } from "../services/api";
 import { connectRealtime } from "../services/realtime";
 
 const severityOf = (alert) =>
-  ["high", "high_priority", "sos", "offline", "panic", "emergency", "critical"].includes(
+  ["high", "high_priority", "sos", "offline", "panic", "emergency", "critical", "low_battery"].includes(
     String(alert.severity || alert.type || "").toLowerCase()
   )
     ? "high"
@@ -129,6 +129,7 @@ export default function AlertsPage() {
     const socket = connectRealtime();
     const refresh = () => load();
     socket.on("alert:new", refresh);
+    socket.on("battery:low", refresh);
     socket.on("alert:updated", refresh);
     socket.on("incident:new", refresh);
     socket.on("incident:updated", refresh);
@@ -274,7 +275,15 @@ export default function AlertsPage() {
                   return (
                     <tr key={item._id || item.id}>
                       <td>
-                        <b>{item.type ? item.type.toUpperCase() : "SAFETY ALERT"}</b>
+                        <b>
+                          {item.type === "low_battery"
+                            ? "🔋 LOW BATTERY FINAL BEACON"
+                            : item.type === "env_hazard"
+                            ? "⛈️ LIVE ENVIRONMENTAL HAZARD"
+                            : item.type
+                            ? item.type.toUpperCase()
+                            : "SAFETY ALERT"}
+                        </b>
                         <small>{item.message}</small>
                       </td>
                       <td>

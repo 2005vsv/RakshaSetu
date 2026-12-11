@@ -19,6 +19,8 @@ import TouristMonitoringPage from "./pages/TouristMonitoringPage";
 import PasswordRecovery from "./pages/PasswordRecovery";
 import AdminManagementPage from "./pages/AdminManagementPage";
 import AnomalyDetectionPage from "./pages/AnomalyDetectionPage";
+import IotSensorHubPage from "./pages/IotSensorHubPage";
+import GuardianShadowPage from "./pages/GuardianShadowPage";
 import "./styles/tourist.css";
 
 function App() {
@@ -31,6 +33,7 @@ function App() {
         <Route path="/forgot-password" element={<PasswordRecovery />} />
         <Route path="/reset-password/:token" element={<PasswordRecovery />} />
         <Route path="/verify/:id" element={<VerifyTouristId />} />
+        <Route path="/live/:token" element={<GuardianShadowPage />} />
         <Route path="/tourist/*" element={<TouristPortal />} />
         <Route path="/alerts" element={<ProtectedRoute><AlertsPage /></ProtectedRoute>} />
         <Route path="/anomalies" element={<ProtectedRoute><AnomalyDetectionPage /></ProtectedRoute>} />
@@ -40,6 +43,7 @@ function App() {
         <Route path="/efir/create" element={<ProtectedRoute><EFIRCreate /></ProtectedRoute>} />
         <Route path="/sos" element={<ProtectedRoute><SOSPage /></ProtectedRoute>} />
         <Route path="/geo" element={<ProtectedRoute><GeoPage /></ProtectedRoute>} />
+        <Route path="/iot" element={<ProtectedRoute><IotSensorHubPage /></ProtectedRoute>} />
         <Route path="/police/login" element={<PoliceLogin />} />
         <Route path="/police/signup" element={<PoliceSignup />} />
         <Route path="/police" element={<PoliceProtectedRoute><PolicePage /></PoliceProtectedRoute>} />

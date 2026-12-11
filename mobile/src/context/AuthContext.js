@@ -7,6 +7,8 @@ import apiClient, {
 } from '../services/apiClient';
 import socketService from '../services/socketService';
 import locationService from '../services/locationService';
+import batteryMonitorService from '../services/batteryMonitorService';
+import notificationService from '../services/notificationService';
 import { API_ENDPOINTS } from '../config/api';
 
 const AuthContext = createContext(null);
@@ -30,6 +32,9 @@ export const AuthProvider = ({ children }) => {
           setUser(savedUser);
           await socketService.connect();
           locationService.startTracking();
+          batteryMonitorService.start();
+          notificationService.startBackgroundMonitor().catch(() => {});
+          notificationService.registerPushTokenWithBackend().catch(() => {});
 
           // Check if token is still valid on backend
           apiClient.get(API_ENDPOINTS.ME).catch((err) => {
@@ -57,6 +62,9 @@ export const AuthProvider = ({ children }) => {
     await storeAuthSession(userData, tokenString);
     await socketService.connect();
     locationService.startTracking();
+    batteryMonitorService.start();
+    notificationService.startBackgroundMonitor().catch(() => {});
+    notificationService.registerPushTokenWithBackend().catch(() => {});
   };
 
   const login = async (email, password) => {
@@ -96,8 +104,10 @@ export const AuthProvider = ({ children }) => {
   const logout = async () => {
     setIsLoading(true);
     try {
-      apiClient.post(API_ENDPOINTS.LOGOUT).catch(() => {});
+      apiClient.post(API_ENDPOINTS.LOGOUT, { pushToken: notificationService.expoPushToken || '' }).catch(() => {});
+      notificationService.stopBackgroundMonitor();
       locationService.stopTracking();
+      batteryMonitorService.stop();
       socketService.disconnect();
       await clearAuthSession();
       setUser(null);

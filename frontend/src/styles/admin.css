@@ -115,3 +115,24 @@ body { background: #f1f5f4; color: #142b29; }
 @media (max-width: 700px) { .incident-summary, .management-row { align-items: stretch; flex-direction: column; }.incident-actions { justify-content: flex-start; }.management-row .incident-actions { justify-content: flex-start; }.incident-actions select { max-width: none; }.page-title-row { align-items: flex-start; flex-direction: column; } }
 @media print { .ops-sidebar, .topbar, .ops-button, .management-tabs { display: none !important; }.content { padding: 0 !important; }.admin-shell { display: block !important; } }
 .support-admin-card { margin-bottom: 16px; }.support-admin-card .section-heading { align-items: center; }.support-admin-card textarea { margin: 6px 0 10px; }
+
+/* Live Tourist Tracking Pulsing Halo (Matches Mobile App Pin) */
+.tourist-live-div-icon, .iot-hazard-center-icon { background: transparent !important; border: none !important; }
+.tourist-pulse-halo {
+  position: absolute;
+  top: -8px;
+  left: 50%;
+  width: 56px;
+  height: 56px;
+  transform: translate(-50%, 0);
+  border-radius: 50%;
+  background: rgba(14, 165, 233, 0.28);
+  border: 2px solid rgba(2, 132, 199, 0.65);
+  animation: touristPulseAnim 1.8s ease-out infinite;
+  z-index: 1;
+  pointer-events: none;
+}
+@keyframes touristPulseAnim {
+  0% { transform: translate(-50%, 0) scale(0.55); opacity: 0.95; }
+  100% { transform: translate(-50%, 0) scale(1.35); opacity: 0; }
+}

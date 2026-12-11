@@ -29,21 +29,12 @@ class SMSService {
     return '+' + cleanPhone;
   }
 
-  // Send Emergency Distress SMS directly to emergency contact
-  async sendDistressAlert(phone, touristName, digitalId, coords = null, customNote = '') {
+  // Shared cellular SMS dispatcher (Fast2SMS -> Twilio -> Simulated Log)
+  async sendRawSms(phone, message, contextLabel = 'EMERGENCY DISTRESS') {
     try {
       if (!phone) return { success: false, error: 'No phone number provided' };
       const formattedPhone = this.formatPhoneNumber(phone);
       const cleanDigits = String(phone).replace(/\D/g, '').slice(-10);
-      const mapsLink = coords?.latitude && coords?.longitude
-        ? `https://maps.google.com/?q=${coords.latitude},${coords.longitude}`
-        : 'Location pending';
-
-      const message = `🚨 EMERGENCY DISTRESS BEACON
-Tourist: ${touristName || 'Tourist'} (#${digitalId || 'DIG-TOURIST'})
-Location: ${mapsLink}
-Status: Police & Control Room Notified. Immediate assistance required.
-Helpline: 112`;
 
       // 1. Try Fast2SMS (popular Indian SMS gateway) if configured
       if (process.env.FAST2SMS_API_KEY && cleanDigits.length === 10) {
@@ -93,7 +84,7 @@ Helpline: 112`;
             reqF.end();
           });
 
-          console.log(`[SMS DISPATCHED via Fast2SMS] Real cellular SMS delivered to ${cleanDigits}:`, fastResult);
+          console.log(`[SMS DISPATCHED via Fast2SMS] [${contextLabel}] Cellular SMS delivered to ${cleanDigits}:`, fastResult);
           return { success: true, gateway: 'fast2sms', result: fastResult };
         } catch (fastErr) {
           console.warn('⚠️ [Fast2SMS Gateway Notice]:', fastErr.message);
@@ -108,16 +99,32 @@ Helpline: 112`;
           from: this.fromNumber,
           to: formattedPhone,
         });
-        console.log(`[SMS DISPATCHED via Twilio] Emergency distress SMS sent to ${formattedPhone}: ${result.sid}`);
+        console.log(`[SMS DISPATCHED via Twilio] [${contextLabel}] SMS sent to ${formattedPhone}: ${result.sid}`);
         return { success: true, messageId: result.sid, gateway: 'twilio' };
       } else {
-        console.log(`[SMS DISPATCHED AUTOMATED] Distress beacon auto-sent to emergency contact ${formattedPhone}:\n${message}`);
+        console.log(`[SMS DISPATCHED AUTOMATED] [${contextLabel}] Auto-sent to emergency contact ${formattedPhone}:\n${message}`);
         return { success: true, simulated: true };
       }
     } catch (error) {
-      console.error(`Emergency SMS dispatch to ${phone} failed:`, error.message);
+      console.error(`SMS dispatch (${contextLabel}) to ${phone} failed:`, error.message);
       return { success: false, error: error.message };
     }
+  }
+
+  // Send Emergency Distress SMS directly to emergency contact
+  async sendDistressAlert(phone, touristName, digitalId, coords = null, customNote = '') {
+    if (!phone) return { success: false, error: 'No phone number provided' };
+    const mapsLink = coords?.latitude && coords?.longitude
+      ? `https://maps.google.com/?q=${coords.latitude},${coords.longitude}`
+      : 'Location pending';
+
+    const message = `🚨 EMERGENCY DISTRESS BEACON
+Tourist: ${touristName || 'Tourist'} (#${digitalId || 'DIG-TOURIST'})
+Location: ${mapsLink}
+Status: Police & Control Room Notified. Immediate assistance required.
+Helpline: 112`;
+
+    return this.sendRawSms(phone, message, 'EMERGENCY DISTRESS');
   }
 
   // Validate message length for trial accounts

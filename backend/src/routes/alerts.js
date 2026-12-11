@@ -3,6 +3,7 @@ const ctrl = require("../controllers/alertsController");
 const auth = require("../middleware/auth");
 
 router.get("/", auth, ctrl.listAlerts);
+router.get("/bg-feed", auth, ctrl.getBackgroundFeed);
 router.post("/", auth, ctrl.createAlert);
 router.put("/geo/:id/resolve", auth, async (req, res) => {
   try {

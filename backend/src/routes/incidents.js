@@ -4,8 +4,17 @@ const Incident = require("../models/Incident");
 const User = require("../models/User");
 const AuditLog = require("../models/AuditLog");
 const auth = require("../middleware/auth");
+const responderTrackerService = require("../services/responderTrackerService");
 const rateLimit = require("express-rate-limit").rateLimit;
-const sosLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 5, standardHeaders: true, legacyHeaders: false, message: { error: "Too many SOS submissions. If you are in immediate danger, call 112 now." } });
+const sosLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 60,
+  keyGenerator: (req) => String(req.user?.id || req.ip || 'anonymous'),
+  standardHeaders: true,
+  legacyHeaders: false,
+  validate: { xForwardedForHeader: false, trustProxy: false, default: false },
+  message: { error: "Too many SOS submissions. If you are in immediate danger, call 112 now." }
+});
 
 const adminOnly = (req, res, next) => req.user.role === "admin" ? next() : res.status(403).json({ error: "Administrator access required" });
 const dto = (incident) => incident;
@@ -129,7 +138,8 @@ router.post("/offline-beacon", async (req, res) => {
       },
     };
     io?.to("admins").emit("incident:new", incPayload);
-    io?.emit("incident:new", incPayload);
+    io?.to("police").emit("incident:new", incPayload);
+    if (touristUser?._id) io?.to(`user:${touristUser._id}`).emit("incident:updated", incPayload);
 
     if (alertDoc) {
       const alertPayload = {
@@ -146,7 +156,8 @@ router.post("/offline-beacon", async (req, res) => {
         },
       };
       io?.to("admins").emit("alert:new", alertPayload);
-      io?.emit("alert:new", alertPayload);
+      io?.to("police").emit("alert:new", alertPayload);
+      if (touristUser?._id) io?.to(`user:${touristUser._id}`).emit("alert:new", alertPayload);
     }
 
     // Automatically dispatch distress SMS directly to registered emergency contacts (parity with admin auto-dispatch)
@@ -301,7 +312,8 @@ router.post("/sms-inbound", async (req, res) => {
       },
     };
     io?.to("admins").emit("incident:new", incPayload);
-    io?.emit("incident:new", incPayload);
+    io?.to("police").emit("incident:new", incPayload);
+    if (touristUser?._id) io?.to(`user:${touristUser._id}`).emit("incident:updated", incPayload);
 
     if (alertDoc) {
       const alertPayload = {
@@ -318,7 +330,8 @@ router.post("/sms-inbound", async (req, res) => {
         },
       };
       io?.to("admins").emit("alert:new", alertPayload);
-      io?.emit("alert:new", alertPayload);
+      io?.to("police").emit("alert:new", alertPayload);
+      if (touristUser?._id) io?.to(`user:${touristUser._id}`).emit("alert:new", alertPayload);
     }
 
     // Support Twilio XML response or JSON
@@ -352,11 +365,28 @@ router.get("/", async (req, res) => {
 
 router.post("/sos", sosLimiter, async (req, res) => {
   try {
-    const user = await User.findById(req.user.id).select("name digitalId phone emergencyContacts accountStatus preferences");
+    let user = await User.findById(req.user.id).select("name digitalId phone emergencyContacts accountStatus preferences role");
+    // Safety guard: never attribute a tourist SOS to the demo admin account if a tourist identity is provided
+    if ((!user || user.role === "admin") && (req.body.touristId || req.body.email || req.body.digitalId)) {
+      const candidate =
+        (req.body.touristId ? await User.findById(req.body.touristId).select("name digitalId phone emergencyContacts accountStatus preferences role") : null) ||
+        (req.body.email ? await User.findOne({ email: String(req.body.email).trim().toLowerCase(), role: "user" }).select("name digitalId phone emergencyContacts accountStatus preferences role") : null) ||
+        (req.body.digitalId ? await User.findOne({ digitalId: String(req.body.digitalId).trim().toUpperCase(), role: "user" }).select("name digitalId phone emergencyContacts accountStatus preferences role") : null);
+      if (candidate) user = candidate;
+    }
     if (!user || user.accountStatus !== "active") return res.status(403).json({ error: "This account cannot create incidents" });
     const existing = await Incident.findOne({ dedupeKey: `sos:${user._id}` });
-    if (existing) return res.status(200).json({ ...existing.toObject(), duplicate: true });
-    const permittedLocation = user.preferences?.locationSharing && user.preferences?.shareWithPolice ? req.body.location : null;
+    if (existing) {
+      const ageMs = Date.now() - new Date(existing.createdAt).getTime();
+      if (ageMs < 15000) {
+        return res.status(200).json({ ...existing.toObject(), duplicate: true });
+      }
+      // Clear stale dedupe lock from previous sessions so fresh SOS triggers succeed cleanly
+      existing.dedupeKey = undefined;
+      await existing.save().catch(() => {});
+    }
+    const shareAllowed = user.preferences?.locationSharing !== false && user.preferences?.shareWithPolice !== false;
+    const permittedLocation = shareAllowed ? req.body.location : null;
     const { latitude, longitude, accuracy, recordedAt } = permittedLocation || {};
     const hasLat = latitude !== undefined && latitude !== null;
     const hasLng = longitude !== undefined && longitude !== null;
@@ -370,6 +400,17 @@ router.post("/sos", sosLimiter, async (req, res) => {
       location: hasLat ? { latitude: Number(latitude), longitude: Number(longitude), accuracy: Number.isFinite(Number(accuracy)) ? Number(accuracy) : undefined, recordedAt: recordedAt ? new Date(recordedAt) : new Date() } : undefined,
       history: [{ status: "new", note: "SOS submitted", actor: user._id, actorName: user.name || "Tourist" }],
     });
+
+    if (hasLat) {
+      const Location = require("../models/Location");
+      Location.create({
+        user: user._id,
+        latitude: Number(latitude),
+        longitude: Number(longitude),
+        accuracy: Number.isFinite(Number(accuracy)) ? Number(accuracy) : null,
+        recordedAt: new Date(),
+      }).catch(() => {});
+    }
     const Alert = require("../models/Alert");
     let alertDoc = null;
     try {
@@ -389,8 +430,20 @@ router.post("/sos", sosLimiter, async (req, res) => {
     const io = req.app.get("io");
     const incPayload = { incident: { ...incident.toObject(), tourist: { _id: user._id, name: user.name, digitalId: user.digitalId, phone: user.phone, emergencyContacts: user.emergencyContacts } } };
     io?.to("admins").emit("incident:new", incPayload);
-    io?.emit("incident:new", incPayload);
+    io?.to("police").emit("incident:new", incPayload);
     io?.to(`user:${user._id}`).emit("incident:updated", { incident: incident.toObject() });
+
+    if (hasLat) {
+      io?.to("admins").emit("location:update", {
+        userId: String(user._id),
+        userName: user.name,
+        digitalId: user.digitalId,
+        latitude: Number(latitude),
+        longitude: Number(longitude),
+        accuracy: Number.isFinite(Number(accuracy)) ? Number(accuracy) : null,
+        recordedAt: new Date().toISOString(),
+      });
+    }
 
     if (alertDoc) {
       const alertPayload = {
@@ -402,7 +455,8 @@ router.post("/sos", sosLimiter, async (req, res) => {
         }
       };
       io?.to("admins").emit("alert:new", alertPayload);
-      io?.emit("alert:new", alertPayload);
+      io?.to("police").emit("alert:new", alertPayload);
+      io?.to(`user:${user._id}`).emit("alert:new", alertPayload);
     }
     res.status(201).json(incident);
   } catch (error) {
@@ -412,6 +466,157 @@ router.post("/sos", sosLimiter, async (req, res) => {
     }
     console.error("SOS incident creation failed:", error.message);
     res.status(500).json({ error: "Could not submit SOS" });
+  }
+});
+
+// --- "Battery Dying" Final Position Beacon (Notifies Admin + Emergency Contacts, NOT Control Room) ---
+router.post("/low-battery", async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id).select("name digitalId phone emergencyContacts");
+    if (!user) return res.status(401).json({ error: "Tourist account not found" });
+
+    const rawPercent = Number(req.body?.batteryPercent);
+    const batteryPercent = Number.isFinite(rawPercent)
+      ? Math.max(1, Math.min(100, Math.round(rawPercent)))
+      : 4;
+
+    const Location = require("../models/Location");
+    const Zone = require("../models/Zone");
+    const Alert = require("../models/Alert");
+    const { contains } = require("../utils/polygon");
+    const smsService = require("../services/smsService");
+
+    let lat = Number(req.body?.location?.latitude ?? req.body?.latitude);
+    let lng = Number(req.body?.location?.longitude ?? req.body?.longitude);
+    const accuracy = Number(req.body?.location?.accuracy ?? req.body?.accuracy);
+    let hasCoords = Number.isFinite(lat) && Number.isFinite(lng) && (lat !== 0 || lng !== 0);
+
+    // Fallback to latest saved GPS fix from MongoDB if request lacked coordinates
+    if (!hasCoords) {
+      const latestLoc = await Location.findOne({ user: user._id }).sort({ recordedAt: -1 }).lean();
+      if (latestLoc && Number.isFinite(latestLoc.latitude) && Number.isFinite(latestLoc.longitude)) {
+        lat = latestLoc.latitude;
+        lng = latestLoc.longitude;
+        hasCoords = true;
+      }
+    }
+
+    // Determine tourist's current safety zone status
+    let zoneLabel = String(req.body?.zoneStatus || "").trim() || "Verified Safe Zone";
+    if (hasCoords) {
+      const activeZones = await Zone.find({
+        is_active: true,
+        $or: [{ targetUser: null }, { targetUser: user._id }],
+      }).select("name zone_type geometry").lean();
+
+      const point = [lng, lat];
+      const matched = activeZones.filter((z) => contains(point, z.geometry));
+      const restricted = matched.find((z) => z.zone_type === "restricted");
+      const risky = matched.find((z) => z.zone_type === "risky");
+      const safe = matched.find((z) => z.zone_type === "safe");
+
+      if (restricted) {
+        zoneLabel = `Restricted Danger Zone (${restricted.name})`;
+      } else if (risky) {
+        zoneLabel = `Caution / Risky Zone (${risky.name})`;
+      } else if (safe) {
+        zoneLabel = `Verified Safe Zone (${safe.name})`;
+      } else {
+        zoneLabel = "Verified Safe Zone";
+      }
+
+      // Persist last known location point so Admin Live Map stays updated
+      Location.create({
+        user: user._id,
+        latitude: lat,
+        longitude: lng,
+        accuracy: Number.isFinite(accuracy) ? accuracy : null,
+        recordedAt: new Date(),
+      }).catch(() => {});
+    }
+
+    const mapsLink = hasCoords
+      ? `https://maps.google.com/?q=${lat.toFixed(6)},${lng.toFixed(6)}`
+      : "Location unavailable";
+
+    const firstName = String(user.name || "Tourist").trim();
+    const message = `🔋 Low Battery Notice: Tourist ${firstName}'s phone is shutting down at ${batteryPercent}% battery. Last known location: ${mapsLink}. Tourist was in a ${zoneLabel}.`;
+
+    const alertDoc = await Alert.create({
+      user: user._id,
+      type: "low_battery",
+      severity: "high",
+      message,
+      geoLocation: hasCoords ? { type: "Point", coordinates: [lng, lat] } : undefined,
+      is_resolved: false,
+    });
+
+    const contacts = Array.isArray(user.emergencyContacts) ? user.emergencyContacts : [];
+    const smsResults = [];
+    for (const contact of contacts) {
+      if (contact?.phone) {
+        const result = await smsService.sendRawSms(contact.phone, message, "LOW BATTERY BEACON");
+        smsResults.push({
+          name: contact.name || "Emergency Contact",
+          phone: contact.phone,
+          ...result,
+        });
+      }
+    }
+
+    const io = req.app.get("io");
+    const alertPayload = {
+      alert: {
+        ...alertDoc.toObject(),
+        latitude: hasCoords ? lat : undefined,
+        longitude: hasCoords ? lng : undefined,
+        location: hasCoords ? { latitude: lat, longitude: lng, recordedAt: new Date() } : undefined,
+        user: { _id: user._id, name: user.name, digitalId: user.digitalId, phone: user.phone },
+      },
+      batteryPercent,
+      zoneLabel,
+      mapsLink,
+    };
+
+    // Route strictly to Admin & owning Tourist (NOT police control room)
+    io?.to("admins").emit("alert:new", alertPayload);
+    io?.to("admins").emit("battery:low", alertPayload);
+    io?.to(`user:${user._id}`).emit("alert:new", alertPayload);
+
+    if (hasCoords) {
+      io?.to("admins").emit("location:update", {
+        userId: String(user._id),
+        userName: user.name,
+        digitalId: user.digitalId,
+        latitude: lat,
+        longitude: lng,
+        accuracy: Number.isFinite(accuracy) ? accuracy : null,
+        batteryPercent,
+        recordedAt: new Date().toISOString(),
+      });
+    }
+
+    AuditLog.create({
+      action: "LOW_BATTERY_BEACON",
+      actor: user._id,
+      targetType: "Alert",
+      targetId: String(alertDoc._id),
+      details: `${batteryPercent}% battery in ${zoneLabel}; notified ${smsResults.length} emergency contact(s) & Admin`,
+    }).catch(() => {});
+
+    return res.status(201).json({
+      success: true,
+      message,
+      batteryPercent,
+      zoneLabel,
+      mapsLink,
+      contactsNotified: smsResults.length,
+      smsResults,
+      alert: alertPayload.alert,
+    });
+  } catch (error) {
+    console.error("Low battery beacon error:", error.message);
+    return res.status(500).json({ error: "Could not send low battery final position beacon" });
   }
 });
 
@@ -577,12 +782,58 @@ router.post("/:id/assign-police", adminOnly, async (req, res) => {
     }
     if (incident.tourist?._id) {
       io?.to(`user:${incident.tourist._id}`).emit("incident:updated", payload);
+      const { sendPushToUsers } = require("../services/pushService");
+      sendPushToUsers([incident.tourist._id], {
+        title: "🚓 Police Response Confirmed!",
+        body: `Officer ${officers[0]?.name || "Unit"} (${officers[0]?.policeStation || "Police"}) has been dispatched to your GPS location!`,
+        data: { screen: "Sos", incidentId: String(incident._id) },
+        isEmergency: true,
+      }).catch(() => {});
+    }
+    if (officers[0]) {
+      responderTrackerService.initDispatchForIncident(io, incident, officers[0]);
     }
 
     res.json({ incident, assignedPolice: incident.assignedPolice });
   } catch (err) {
     console.error("Assign police error:", err);
     res.status(500).json({ error: "Failed to assign police officers" });
+  }
+});
+
+// Tourist fetches live approaching Police Responder coordinates & ETA for active SOS
+router.get("/active-responder", async (req, res) => {
+  try {
+    const activeSos = await Incident.findOne({
+      tourist: req.user.id,
+      status: { $in: ["assigned", "responding"] },
+    }).sort({ updatedAt: -1 });
+
+    if (!activeSos) {
+      return res.json({ active: false });
+    }
+    const tracker = responderTrackerService.getTrackerForIncident(activeSos);
+    return res.json(tracker || { active: false });
+  } catch (err) {
+    return res.status(500).json({ active: false, error: err.message });
+  }
+});
+
+// Advance live patrol approach step (used by Police GPS stream or live classroom demo)
+router.post("/:id/responder-step", async (req, res) => {
+  try {
+    const incident = await Incident.findById(req.params.id);
+    if (!incident) return res.status(404).json({ error: "Incident not found" });
+    const isOwner = String(incident.tourist) === String(req.user.id);
+    const isResponder = ["admin", "police"].includes(req.user.role);
+    if (!isOwner && !isResponder) {
+      return res.status(403).json({ error: "Access denied" });
+    }
+    const io = req.app.get("io");
+    const tracker = responderTrackerService.stepApproachTowardTourist(io, incident);
+    return res.json({ success: true, ...(tracker || { active: false }) });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
   }
 });
 
@@ -626,6 +877,21 @@ router.get("/admin/locations", adminOnly, async (req, res) => {
     const byId = new Map(latest.map((row) => [String(row._id), row.point]));
     res.json(users.map((user) => ({ tourist: user, location: byId.get(String(user._id)) || null, freshness: byId.has(String(user._id)) ? (Date.now() - new Date(byId.get(String(user._id)).recordedAt).getTime() < 5 * 60_000 ? "recent" : "stale") : "unavailable", activeTrip: activeTrips.find((trip) => String(trip.user) === String(user._id)) || null, incidents: openIncidents.filter((incident) => String(incident.tourist) === String(user._id)) })));
   } catch { res.status(500).json({ error: "Could not load consented locations" }); }
+});
+
+router.get("/admin/locations/:userId/trail", adminOnly, async (req, res) => {
+  if (req.user.adminRole === "responder") return res.status(403).json({ error: "Monitoring officer access required" });
+  try {
+    const Location = require("../models/Location");
+    const points = await Location.find({ user: req.params.userId })
+      .sort({ recordedAt: -1 })
+      .limit(50)
+      .select("latitude longitude accuracy speed recordedAt")
+      .lean();
+    res.json({ success: true, points: points.reverse() });
+  } catch {
+    res.status(500).json({ error: "Could not load location trail" });
+  }
 });
 
 module.exports = router;

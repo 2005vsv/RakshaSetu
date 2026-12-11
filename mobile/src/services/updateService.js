@@ -6,8 +6,8 @@ import { API_ENDPOINTS } from '../config/api';
 import notificationService from './notificationService';
 
 // Current installed version in app
-export const CURRENT_APP_VERSION = '1.0.3';
-export const CURRENT_VERSION_CODE = 4;
+export const CURRENT_APP_VERSION = '1.0.4';
+export const CURRENT_VERSION_CODE = 5;
 
 const DISMISSED_UPDATE_KEY = '@rakshasetu_dismissed_update';
 
@@ -125,10 +125,10 @@ class UpdateService {
    * Downloads the APK file internally into app cache and launches the Android installer
    */
   async downloadAndInstallUpdate(url, onProgress) {
-    const targetUrl = url || this.updateInfo?.downloadUrl || 'https://github.com/2005vsv/RakshaSetu/releases/download/v1.0.3/RakshaSetu.apk';
+    const targetUrl = url || this.updateInfo?.downloadUrl || 'https://github.com/2005vsv/RakshaSetu/releases/download/v1.0.4/RakshaSetu.apk';
 
     try {
-      const destination = `${FileSystem.cacheDirectory || FileSystem.documentDirectory}RakshaSetu_v1.0.3.apk`;
+      const destination = `${FileSystem.cacheDirectory || FileSystem.documentDirectory}RakshaSetu_v1.0.4.apk`;
 
       // Clean old temp APK if present
       try {

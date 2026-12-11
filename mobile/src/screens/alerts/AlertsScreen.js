@@ -110,8 +110,12 @@ export default function AlertsScreen() {
     const sev = String(alert?.severity || alert?.priority || '').toLowerCase();
     const type = String(alert?.type || '').toLowerCase();
 
-    if (sev === 'high' || type === 'panic' || type === 'sos' || type === 'emergency') {
-      return { color: Colors.danger, icon: 'warning', label: 'HIGH RISK' };
+    if (sev === 'high' || type === 'panic' || type === 'sos' || type === 'emergency' || type === 'iot_disaster') {
+      return {
+        color: Colors.danger,
+        icon: 'warning',
+        label: type === 'iot_disaster' ? 'IOT DISASTER' : 'HIGH RISK',
+      };
     }
     if (sev === 'medium' || type === 'geofence' || type === 'warning') {
       return { color: Colors.warning, icon: 'alert-circle', label: 'CAUTION' };
@@ -129,7 +133,7 @@ export default function AlertsScreen() {
     // Status / Severity match
     if (filter === 'active' && isResolved) return false;
     if (filter === 'resolved' && !isResolved) return false;
-    if (filter === 'high' && aSev !== 'high' && aType !== 'panic' && aType !== 'sos') return false;
+    if (filter === 'high' && aSev !== 'high' && aType !== 'panic' && aType !== 'sos' && aType !== 'iot_disaster') return false;
     if (filter === 'medium' && aSev !== 'medium' && aType !== 'geofence') return false;
     if (filter === 'low' && aSev !== 'low') return false;
 

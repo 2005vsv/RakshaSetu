@@ -73,6 +73,9 @@ exports.listAlerts = async (req, res) => {
       }
     }
 
+    // Ensure newest alerts & SOS events always appear first
+    normalized.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+
     res.json(normalized);
   } catch (err) {
     console.error("List alerts error:", err);
@@ -161,5 +164,139 @@ exports.resolveAlert = async (req, res) => {
     res.json({ ...updated.toObject(), status: "resolved" });
   } catch (err) {
     res.status(500).json({ error: "Failed to resolve alert" });
+  }
+};
+
+exports.getBackgroundFeed = async (req, res) => {
+  try {
+    const userId = req.user?.id;
+    const rawSince = Number(req.query.since || 0);
+    const lookbackMs = Number.isFinite(rawSince) && rawSince > 0
+      ? Math.max(rawSince - 5000, Date.now() - 24 * 60 * 60 * 1000)
+      : Date.now() - 5 * 60 * 1000;
+    const sinceDate = new Date(lookbackMs);
+
+    const Zone = require("../models/Zone");
+    const Incident = require("../models/Incident");
+    const Announcement = require("../models/Announcement");
+    const SupportRequest = require("../models/SupportRequest");
+
+    const [alerts, zones, incidents, announcements, supportReplies] = await Promise.all([
+      Alert.find({
+        $or: [{ user: userId }, { user: null }, { user: { $exists: false } }],
+        is_resolved: false,
+        createdAt: { $gte: sinceDate },
+      })
+        .sort({ createdAt: -1 })
+        .limit(20)
+        .lean(),
+      Zone.find({
+        is_active: true,
+        $or: [{ targetUser: null }, { targetUser: { $exists: false } }, { targetUser: userId }],
+        createdAt: { $gte: sinceDate },
+      })
+        .sort({ createdAt: -1 })
+        .limit(10)
+        .lean(),
+      Incident.find({
+        tourist: userId,
+        status: { $in: ["assigned", "responding", "resolved"] },
+        updatedAt: { $gte: sinceDate },
+      })
+        .sort({ updatedAt: -1 })
+        .limit(10)
+        .lean(),
+      Announcement.find({
+        published: { $ne: false },
+        createdAt: { $gte: sinceDate },
+      })
+        .sort({ createdAt: -1 })
+        .limit(10)
+        .lean(),
+      SupportRequest.find({
+        tourist: userId,
+        response: { $exists: true, $ne: "" },
+        updatedAt: { $gte: sinceDate },
+      })
+        .sort({ updatedAt: -1 })
+        .limit(5)
+        .lean(),
+    ]);
+
+    const events = [];
+
+    for (const a of alerts) {
+      const t = String(a.type || "").toLowerCase();
+      const isEmergency = a.severity === "critical" || a.severity === "high" || t === "sos" || t === "iot_disaster" || t === "geofence";
+      const title = t === "iot_disaster"
+        ? "🚨 IoT Disaster Alert"
+        : t === "env_hazard"
+        ? "⚠️ Live Weather / Hazard Alert"
+        : t === "geofence"
+        ? "⚠️ Risk Zone Alert"
+        : "🚨 Emergency Alert Active";
+      events.push({
+        id: `alert:${a._id}`,
+        title,
+        body: a.message || "Important safety alert in your area.",
+        isEmergency,
+        screen: t === "iot_disaster" || t === "geofence" ? "Map" : "Alerts",
+        createdAt: new Date(a.createdAt || Date.now()).getTime(),
+      });
+    }
+
+    for (const z of zones) {
+      if (String(z.description || "").includes("[AUTO-IOT-SENSOR]")) continue;
+      events.push({
+        id: `zone:${z._id}`,
+        title: "⚠️ New Risk Zone Created",
+        body: `Admin created "${z.name || "High Risk Zone"}". Avoid entering this perimeter.`,
+        isEmergency: z.zone_type === "restricted",
+        screen: "Map",
+        createdAt: new Date(z.createdAt || Date.now()).getTime(),
+      });
+    }
+
+    for (const inc of incidents) {
+      const st = String(inc.status || "").toLowerCase();
+      const station = inc.assignedPolice?.[0]?.station || inc.assignedName || "Local Police Unit";
+      events.push({
+        id: `inc:${inc._id}:${st}`,
+        title: st === "resolved" ? "✅ SOS Incident Resolved" : "🚓 Police Response Confirmed!",
+        body: st === "resolved"
+          ? "Authorities have marked your emergency case as safely resolved."
+          : `Officer/Station [${station}] is assigned and responding to your location!`,
+        isEmergency: st !== "resolved",
+        screen: "Sos",
+        createdAt: new Date(inc.updatedAt || inc.createdAt || Date.now()).getTime(),
+      });
+    }
+
+    for (const ann of announcements) {
+      events.push({
+        id: `ann:${ann._id}`,
+        title: `📢 ${ann.title || "Safety Announcement"}`,
+        body: ann.body || ann.message || "New safety announcement published by administration.",
+        isEmergency: ann.severity === "urgent",
+        screen: "Alerts",
+        createdAt: new Date(ann.createdAt || Date.now()).getTime(),
+      });
+    }
+
+    for (const sup of supportReplies) {
+      events.push({
+        id: `sup:${sup._id}:${sup.status}`,
+        title: "💬 Support Response Received",
+        body: `Admin reply: ${sup.response}`,
+        isEmergency: false,
+        screen: "Support",
+        createdAt: new Date(sup.updatedAt || sup.createdAt || Date.now()).getTime(),
+      });
+    }
+
+    events.sort((a, b) => a.createdAt - b.createdAt);
+    return res.json({ success: true, serverTime: Date.now(), events });
+  } catch (err) {
+    return res.status(500).json({ error: "Could not load background alert feed" });
   }
 };

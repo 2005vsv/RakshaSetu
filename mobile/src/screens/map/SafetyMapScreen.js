@@ -15,7 +15,10 @@ import {
   Vibration,
   Platform,
   Linking,
+  Share,
+  KeyboardAvoidingView,
 } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import WebView from 'react-native-webview';
 import { useFocusEffect } from '@react-navigation/native';
 import { Ionicons } from '@expo/vector-icons';
@@ -29,6 +32,8 @@ import socketService from '../../services/socketService';
 import { API_ENDPOINTS } from '../../config/api';
 import { STATIC_LEAFLET_HTML } from './leafletTemplate';
 import geocodingService, { POPULAR_INDIAN_DESTINATIONS } from '../../services/geocodingService';
+import { shareTripShadow, promptShadowLinkActions } from '../../services/tripShadowHelper';
+import notificationService from '../../services/notificationService';
 
 const { width } = Dimensions.get('window');
 const RADAR_SIZE = Math.min(width - 40, 280);
@@ -191,6 +196,7 @@ export default function SafetyMapScreen({ navigation }) {
   const [showRiskZones, setShowRiskZones] = useState(true);
   const [showHistory, setShowHistory] = useState(false);
   const [activeZoneAlert, setActiveZoneAlert] = useState(null);
+  const [iotDisasterAlert, setIotDisasterAlert] = useState(null);
   const [loggingAlert, setLoggingAlert] = useState(false);
 
   // 🏥 1-Tap "Safe Havens" Locator State
@@ -204,6 +210,8 @@ export default function SafetyMapScreen({ navigation }) {
   const [activeTrip, setActiveTrip] = useState(null);
   const [tripRouteData, setTripRouteData] = useState(null);
   const [loadingTripRoute, setLoadingTripRoute] = useState(false);
+  const [sharingShadow, setSharingShadow] = useState(false);
+  const tripEndpointsRef = useRef({ startCoords: null, destCoords: null });
   const [showTripRegisterModal, setShowTripRegisterModal] = useState(false);
   const [tripDestInput, setTripDestInput] = useState('');
   const [tripStartInput, setTripStartInput] = useState('');
@@ -216,9 +224,37 @@ export default function SafetyMapScreen({ navigation }) {
   const destSearchTimer = useRef(null);
   const startSearchTimer = useRef(null);
 
+  // 🔍 Direct Map Search, Satellite Layer, Pre-Visit Safety Check & Saved Labels
+  const SAVED_PLACES_KEY = '@rakshasetu_saved_places_v1';
+  const [mapSearchInput, setMapSearchInput] = useState('');
+  const [mapSearchSuggestions, setMapSearchSuggestions] = useState([]);
+  const [loadingMapSearch, setLoadingMapSearch] = useState(false);
+  const mapSearchTimer = useRef(null);
+  const [mapLayerMode, setMapLayerMode] = useState('street'); // 'street' | 'satellite'
+  const [inspectedSpot, setInspectedSpot] = useState(null);
+  const [loadingSpotCheck, setLoadingSpotCheck] = useState(false);
+  const [savedPlaces, setSavedPlaces] = useState([]);
+  const [showLabelModal, setShowLabelModal] = useState(false);
+  const [labelTitleInput, setLabelTitleInput] = useState('');
+  const [labelTagInput, setLabelTagInput] = useState('hotel');
+  const [labelCoordsTarget, setLabelCoordsTarget] = useState(null);
+
+  // ⛈️ Background Environmental Hazard Scan (for map pin overlays when triggered)
+  const [envScan, setEnvScan] = useState(null);
+  const seenEnvHazardIdsRef = useRef(new Set());
+  const lastEnvScanCoordsRef = useRef(null);
+
+  // 🚦 Live Traffic, Waze Road Incidents, Auto-Detour & Police Responder Approach Tracker
+  const [roadIncidents, setRoadIncidents] = useState([]);
+  const [showRoadReportModal, setShowRoadReportModal] = useState(false);
+  const [submittingRoadReport, setSubmittingRoadReport] = useState(false);
+  const [routeRefreshTick, setRouteRefreshTick] = useState(0);
+  const [responderTracker, setResponderTracker] = useState(null);
+
   const webViewRef = useRef(null);
   const hasCenteredUser = useRef(false);
   const lastRouteTripKeyRef = useRef('');
+  const seenIotZoneIdsRef = useRef(new Set());
 
   // Radar HUD animations
   const pulseAnim1 = useRef(new Animated.Value(0)).current;
@@ -274,6 +310,7 @@ export default function SafetyMapScreen({ navigation }) {
         const loc = await locationService.getCurrentLocation();
         if (loc) {
           setCoords(loc);
+          locationService.syncLocationToServer(loc).catch(() => {});
         }
       } catch (e) {
         console.warn('GPS location error:', e.message);
@@ -297,9 +334,287 @@ export default function SafetyMapScreen({ navigation }) {
     }
   }, []);
 
+  const refreshZonesOnly = useCallback(async () => {
+    try {
+      const zoneRes = await apiClient.get(API_ENDPOINTS.ZONES);
+      const zoneList = Array.isArray(zoneRes?.data)
+        ? zoneRes.data
+        : Array.isArray(zoneRes?.data?.zones)
+          ? zoneRes.data.zones
+          : [];
+      setZones(zoneList);
+
+      // Detect newly arrived IoT disaster zones via HTTP sync (backup if Socket packet was delayed/dropped)
+      const autoZones = zoneList.filter((z) =>
+        String(z?.description || '').includes('[AUTO-IOT-SENSOR]')
+      );
+      if (autoZones.length === 0) {
+        setIotDisasterAlert(null);
+      } else {
+        for (const az of autoZones) {
+          const azId = String(az._id || az.id || '');
+          if (azId && !seenIotZoneIdsRef.current.has(azId)) {
+            seenIotZoneIdsRef.current.add(azId);
+            const center = getZoneCenter(az.geometry);
+            const fallbackPayload = {
+              nodeId: 'IOT-AUTO',
+              title: az.name || '🚨 Live IoT Disaster Alert',
+              message: az.description || 'Hazardous conditions detected on your route.',
+              reason: az.description || '',
+              location: center ? { latitude: center.latitude, longitude: center.longitude } : null,
+              zone: az,
+            };
+            setIotDisasterAlert(fallbackPayload);
+            Vibration.vibrate([0, 500, 200, 500]);
+            Alert.alert(
+              fallbackPayload.title,
+              fallbackPayload.message,
+              [
+                center
+                  ? {
+                      text: 'Locate on Map',
+                      onPress: () => {
+                        setActiveViewMode('map');
+                        webViewRef.current?.injectJavaScript(`
+                          if (typeof window.zoomToCoords === 'function') {
+                            window.zoomToCoords(${center.latitude}, ${center.longitude}, 18);
+                          }
+                          true;
+                        `);
+                      },
+                    }
+                  : null,
+                { text: 'Acknowledge', style: 'cancel' },
+              ].filter(Boolean)
+            );
+            break;
+          }
+        }
+      }
+    } catch (_) {}
+  }, []);
+
   useEffect(() => {
     loadMapData();
   }, [loadMapData]);
+
+  const refreshRoadIncidents = useCallback(async () => {
+    try {
+      const res = await apiClient.get(API_ENDPOINTS.TRAFFIC_INCIDENTS);
+      const list = Array.isArray(res?.data?.incidents) ? res.data.incidents : [];
+      setRoadIncidents(list);
+      if (webViewRef.current && mapReady) {
+        const jsonInc = JSON.stringify(list).replace(/</g, '\\u003c');
+        const tomtomUrl = res?.data?.tomtomFlowTileUrl || '';
+        webViewRef.current.injectJavaScript(`
+          if (typeof window.setRoadIncidents === 'function') {
+            window.setRoadIncidents(${jsonInc});
+          }
+          if (typeof window.setTomTomTrafficUrl === 'function') {
+            window.setTomTomTrafficUrl(${JSON.stringify(tomtomUrl)});
+          }
+          true;
+        `);
+      }
+    } catch (_) {}
+  }, [mapReady]);
+
+  const refreshActiveResponder = useCallback(async () => {
+    try {
+      const res = await apiClient.get(API_ENDPOINTS.ACTIVE_RESPONDER);
+      const tr = res?.data;
+      if (tr?.active && tr?.responderLocation) {
+        setResponderTracker(tr);
+        if (webViewRef.current && mapReady) {
+          const tLat = tr.touristLocation?.latitude ?? coords?.latitude ?? 'null';
+          const tLng = tr.touristLocation?.longitude ?? coords?.longitude ?? 'null';
+          webViewRef.current.injectJavaScript(`
+            if (typeof window.setResponderTracker === 'function') {
+              window.setResponderTracker(${tr.responderLocation.latitude}, ${tr.responderLocation.longitude}, ${tLat}, ${tLng}, ${JSON.stringify(tr.officer?.name || 'Officer')}, ${JSON.stringify(tr.officer?.station || '')}, ${Number(tr.etaMinutes || 1)}, ${Number(tr.distanceMeters || 0)}, ${tr.arrived ? 'true' : 'false'});
+            }
+            true;
+          `);
+        }
+      } else {
+        setResponderTracker(null);
+        webViewRef.current?.injectJavaScript('if (typeof window.clearResponderTracker === "function") window.clearResponderTracker(); true;');
+      }
+    } catch (_) {}
+  }, [mapReady, coords]);
+
+  // Real-time Socket.IO listeners for automated IoT disaster risk zones & alerts
+  useEffect(() => {
+    socketService.connect();
+
+    const removeZoneById = (zId) => {
+      if (!zId) return;
+      const targetStr = String(zId);
+      setZones((prev) =>
+        (Array.isArray(prev) ? prev : []).filter((z) => String(z?._id || z?.id) !== targetStr)
+      );
+      setActiveZoneAlert((prev) =>
+        prev && String(prev?._id || prev?.id) === targetStr ? null : prev
+      );
+    };
+
+    const unsubCreated = socketService.on('geofence:created', (zone) => {
+      if (zone && (zone._id || zone.id)) {
+        setZones((prev) => {
+          const filtered = (Array.isArray(prev) ? prev : []).filter(
+            (z) => String(z?._id || z?.id) !== String(zone._id || zone.id)
+          );
+          return [zone, ...filtered];
+        });
+      }
+      refreshZonesOnly();
+    });
+    const unsubUpdated = socketService.on('geofence:updated', () => {
+      refreshZonesOnly();
+    });
+    const unsubDeleted = socketService.on('geofence:deleted', (zone) => {
+      removeZoneById(zone?._id || zone?.id);
+      setIotDisasterAlert(null);
+      refreshZonesOnly();
+    });
+    const unsubDeact = socketService.on('geofence:deactivated', (zone) => {
+      removeZoneById(zone?._id || zone?.id);
+      setIotDisasterAlert(null);
+      refreshZonesOnly();
+    });
+    const unsubIotDisaster = socketService.on('iot:disaster', (payload) => {
+      if (!payload) return;
+      if (payload.zone) {
+        const zId = String(payload.zone._id || payload.zone.id || '');
+        if (zId) seenIotZoneIdsRef.current.add(zId);
+        setZones((prev) => {
+          const filtered = (Array.isArray(prev) ? prev : []).filter(
+            (z) => String(z._id || z.id) !== zId
+          );
+          return [payload.zone, ...filtered];
+        });
+      } else {
+        refreshZonesOnly();
+      }
+      setIotDisasterAlert(payload);
+      Vibration.vibrate([0, 500, 200, 500]);
+
+      // Trigger safe route recalculation around newly spawned disaster polygon if trip active
+      if (activeTrip) {
+        lastRouteTripKeyRef.current = '';
+        setTripRouteData(null);
+      }
+
+      Alert.alert(
+        payload.title || '🚨 Live IoT Disaster Alert',
+        payload.message || 'Hazardous conditions detected on your route. An automatic risk zone has been created.',
+        [
+          {
+            text: 'Locate on Map',
+            onPress: () => {
+              const lat = payload.location?.latitude;
+              const lng = payload.location?.longitude;
+              if (Number.isFinite(Number(lat)) && Number.isFinite(Number(lng))) {
+                setActiveViewMode('map');
+                webViewRef.current?.injectJavaScript(`
+                  if (typeof window.zoomToCoords === 'function') {
+                    window.zoomToCoords(${Number(lat)}, ${Number(lng)}, 18);
+                  }
+                  true;
+                `);
+              }
+            },
+          },
+          { text: 'Acknowledge', style: 'cancel' },
+        ]
+      );
+    });
+    const unsubIotResolved = socketService.on('iot:resolved', (data) => {
+      setIotDisasterAlert(null);
+      if (Array.isArray(data?.clearedZoneIds)) {
+        data.clearedZoneIds.forEach((id) => {
+          seenIotZoneIdsRef.current.delete(String(id));
+          removeZoneById(id);
+        });
+      } else if (data?.clearedZoneId) {
+        seenIotZoneIdsRef.current.delete(String(data.clearedZoneId));
+        removeZoneById(data.clearedZoneId);
+      }
+      if (activeTrip) {
+        lastRouteTripKeyRef.current = '';
+        setTripRouteData(null);
+      }
+      refreshZonesOnly();
+    });
+
+    const unsubTraffic = socketService.on('traffic:update', () => {
+      refreshRoadIncidents();
+      if (activeTrip) {
+        lastRouteTripKeyRef.current = '';
+        setRouteRefreshTick((t) => t + 1);
+      }
+    });
+
+    const unsubTrafficCleared = socketService.on('hazard:cleared', () => {
+      refreshRoadIncidents();
+      if (activeTrip) {
+        lastRouteTripKeyRef.current = '';
+        setRouteRefreshTick((t) => t + 1);
+      }
+    });
+
+    const unsubResponder = socketService.on('responder:location', (tracker) => {
+      if (!tracker || !tracker.active) {
+        setResponderTracker(null);
+        webViewRef.current?.injectJavaScript('if (typeof window.clearResponderTracker === "function") window.clearResponderTracker(); true;');
+        return;
+      }
+      setResponderTracker(tracker);
+      if (webViewRef.current && mapReady && tracker.responderLocation) {
+        const tLat = tracker.touristLocation?.latitude ?? coords?.latitude ?? 'null';
+        const tLng = tracker.touristLocation?.longitude ?? coords?.longitude ?? 'null';
+        webViewRef.current.injectJavaScript(`
+          if (typeof window.setResponderTracker === 'function') {
+            window.setResponderTracker(${tracker.responderLocation.latitude}, ${tracker.responderLocation.longitude}, ${tLat}, ${tLng}, ${JSON.stringify(tracker.officer?.name || 'Officer')}, ${JSON.stringify(tracker.officer?.station || '')}, ${Number(tracker.etaMinutes || 1)}, ${Number(tracker.distanceMeters || 0)}, ${tracker.arrived ? 'true' : 'false'});
+          }
+          true;
+        `);
+      }
+    });
+
+    const unsubIncidentUpdate = socketService.on('incident:updated', (data) => {
+      const st = String(data?.incident?.status || '').toLowerCase();
+      if (['resolved', 'cancelled'].includes(st)) {
+        setResponderTracker(null);
+        webViewRef.current?.injectJavaScript('if (typeof window.clearResponderTracker === "function") window.clearResponderTracker(); true;');
+      } else if (['assigned', 'responding'].includes(st)) {
+        refreshActiveResponder();
+      }
+    });
+
+    return () => {
+      unsubCreated();
+      unsubUpdated();
+      unsubDeleted();
+      unsubDeact();
+      unsubIotDisaster();
+      unsubIotResolved();
+      unsubTraffic();
+      unsubTrafficCleared();
+      unsubResponder();
+      unsubIncidentUpdate();
+    };
+  }, [refreshZonesOnly, activeTrip, mapReady, coords, refreshRoadIncidents, refreshActiveResponder]);
+
+  // Periodic sync while Safety Map is focused so zone updates or clears always reflect cleanly
+  useFocusEffect(
+    useCallback(() => {
+      refreshZonesOnly();
+      const timer = setInterval(() => {
+        refreshZonesOnly();
+      }, 4000);
+      return () => clearInterval(timer);
+    }, [refreshZonesOnly])
+  );
 
   // Continuously listen to GPS telemetry and update map marker as user walks
   useEffect(() => {
@@ -408,6 +723,10 @@ export default function SafetyMapScreen({ navigation }) {
 
         if (isCancelled || !route || !route.geometry) return;
         lastRouteTripKeyRef.current = tripKey;
+        tripEndpointsRef.current = {
+          startCoords: hasCustomStart ? originCoords : null,
+          destCoords,
+        };
         setTripRouteData(route);
 
         // 4. Inject route, destination pin, and optional start pin into Leaflet WebView
@@ -423,7 +742,8 @@ export default function SafetyMapScreen({ navigation }) {
                 ${destCoords.longitude},
                 ${hasCustomStart ? originCoords.latitude : 'null'},
                 ${hasCustomStart ? originCoords.longitude : 'null'},
-                ${JSON.stringify(hasCustomStart ? activeTrip.startPoint : '')}
+                ${JSON.stringify(hasCustomStart ? activeTrip.startPoint : '')},
+                ${JSON.stringify(route.segmentSeverities || [])}
               );
             }
             true;
@@ -442,7 +762,27 @@ export default function SafetyMapScreen({ navigation }) {
     return () => {
       isCancelled = true;
     };
-  }, [activeTrip, mapReady]);
+  }, [activeTrip, mapReady, routeRefreshTick]);
+
+  const handleShareActiveTripShadow = async (tripOverride = null) => {
+    const targetTrip = tripOverride || activeTrip;
+    if (!targetTrip) return;
+    setSharingShadow(true);
+    try {
+      const res = await shareTripShadow(targetTrip, tripEndpointsRef.current || {});
+      if (res?.trip && !tripOverride) {
+        setActiveTrip((prev) => (prev ? { ...prev, ...res.trip } : res.trip));
+      }
+      promptShadowLinkActions(
+        res.shareUrl,
+        `${targetTrip.startPoint ? `${targetTrip.startPoint} ➔ ` : ''}${targetTrip.destination}`
+      );
+    } catch (e) {
+      Alert.alert('Shadow Link Error', e.message || 'Could not generate Guardian Angel link.');
+    } finally {
+      setSharingShadow(false);
+    }
+  };
 
   // Complete active trip and close route direction on map
   const handleCompleteActiveTrip = async () => {
@@ -580,7 +920,14 @@ export default function SafetyMapScreen({ navigation }) {
 
       Alert.alert(
         'Trip Registered & Active 🛣️',
-        `Safe journey! Computing the shortest safe route avoiding danger zones to ${newTrip.destination}.`
+        `Safe journey! Computing the shortest safe route avoiding danger zones to ${newTrip.destination}.`,
+        [
+          { text: 'OK', style: 'cancel' },
+          {
+            text: '🛡️ Share Trip Shadow',
+            onPress: () => handleShareActiveTripShadow(newTrip),
+          },
+        ]
       );
     } catch (e) {
       Alert.alert('Registration Error', e.message || 'Could not register trip.');
@@ -597,6 +944,8 @@ export default function SafetyMapScreen({ navigation }) {
     if (coords && safeZones.length > 0) {
       const entered = checkPointInZones(coords, safeZones);
       setActiveZoneAlert(entered || null);
+    } else {
+      setActiveZoneAlert(null);
     }
   }, [coords, safeZones]);
 
@@ -708,6 +1057,388 @@ export default function SafetyMapScreen({ navigation }) {
     }
   };
 
+  useEffect(() => {
+    AsyncStorage.getItem(SAVED_PLACES_KEY)
+      .then((raw) => {
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) setSavedPlaces(parsed);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (!mapReady || !webViewRef.current) return;
+    const jsonPlaces = JSON.stringify(savedPlaces).replace(/</g, '\\u003c');
+    webViewRef.current.injectJavaScript(`
+      if (typeof window.renderSavedPlaces === 'function') {
+        window.renderSavedPlaces(${jsonPlaces});
+      }
+      true;
+    `);
+  }, [mapReady, savedPlaces]);
+
+  const fetchEnvironmentalHazards = useCallback(async (targetCoords = null, scenario = '') => {
+    const loc = targetCoords || coords;
+    if (!loc || !Number.isFinite(Number(loc.latitude)) || !Number.isFinite(Number(loc.longitude))) {
+      return;
+    }
+    try {
+      const destC = tripEndpointsRef.current?.destCoords;
+      const params = {
+        lat: Number(loc.latitude),
+        lng: Number(loc.longitude),
+        ...(destC?.latitude && destC?.longitude ? { destLat: destC.latitude, destLng: destC.longitude } : {}),
+        ...(scenario ? { scenario } : {}),
+      };
+      const res = await apiClient.get(API_ENDPOINTS.HAZARDS_LIVE, { params, timeout: 14000 });
+      const data = res.data;
+      if (data?.success) {
+        setEnvScan(data);
+        const hzList = Array.isArray(data.hazards) ? data.hazards : [];
+        if (webViewRef.current && mapReady) {
+          const jsonHz = JSON.stringify(hzList).replace(/</g, '\\u003c');
+          webViewRef.current.injectJavaScript(`
+            if (typeof window.setEnvironmentalHazards === 'function') {
+              window.setEnvironmentalHazards(${jsonHz});
+            }
+            true;
+          `);
+        }
+        // Alert phone once for newly discovered severe hazards
+        for (const hz of hzList) {
+          if ((hz.severity === 'critical' || hz.severity === 'high') && !seenEnvHazardIdsRef.current.has(hz.id)) {
+            seenEnvHazardIdsRef.current.add(hz.id);
+            notificationService.showNotification({
+              title: `${hz.emoji || '⚠️'} ${hz.title}`,
+              body: hz.message,
+              data: { screen: 'MapTab' },
+              isEmergency: hz.severity === 'critical',
+            }).catch(() => {});
+          }
+        }
+      }
+    } catch (_) {
+    }
+  }, [coords, mapReady]);
+
+  useEffect(() => {
+    if (!coords || !Number.isFinite(Number(coords.latitude)) || !Number.isFinite(Number(coords.longitude))) {
+      return;
+    }
+    const prev = lastEnvScanCoordsRef.current;
+    const movedKm = prev ? getDistanceKm(prev.latitude, prev.longitude, coords.latitude, coords.longitude) : Infinity;
+    if (movedKm >= 1.5 || !envScan) {
+      lastEnvScanCoordsRef.current = coords;
+      fetchEnvironmentalHazards(coords);
+    }
+  }, [coords, fetchEnvironmentalHazards, envScan]);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      if (coords) fetchEnvironmentalHazards(coords);
+    }, 180000);
+    return () => clearInterval(timer);
+  }, [coords, fetchEnvironmentalHazards]);
+
+  useEffect(() => {
+    if (mapReady && envScan?.hazards && webViewRef.current) {
+      const jsonHz = JSON.stringify(envScan.hazards).replace(/</g, '\\u003c');
+      webViewRef.current.injectJavaScript(`
+        if (typeof window.setEnvironmentalHazards === 'function') {
+          window.setEnvironmentalHazards(${jsonHz});
+        }
+        true;
+      `);
+    }
+  }, [mapReady, envScan]);
+
+  useEffect(() => {
+    if (mapReady) {
+      refreshRoadIncidents();
+      refreshActiveResponder();
+    }
+  }, [mapReady, refreshRoadIncidents, refreshActiveResponder]);
+
+  const ROAD_REPORT_OPTIONS = [
+    { type: 'accident', emoji: '💥', title: 'Road Accident', severity: 'red' },
+    { type: 'traffic_jam', emoji: '🚦', title: 'Heavy Traffic Jam', severity: 'red' },
+    { type: 'waterlogging', emoji: '🌊', title: 'Waterlogging / Flood', severity: 'red' },
+    { type: 'road_closed', emoji: '🚧', title: 'Road Blocked / Closed', severity: 'red' },
+    { type: 'poor_lighting', emoji: '🌑', title: 'Poor Street Lighting', severity: 'amber' },
+  ];
+
+  const handleReportRoadIncident = async (opt) => {
+    const loc = inspectedSpot || coords;
+    if (!loc || !Number.isFinite(Number(loc.latitude)) || !Number.isFinite(Number(loc.longitude))) {
+      Alert.alert('GPS Needed', 'Please wait for GPS or tap a road spot on the map first.');
+      return;
+    }
+    setSubmittingRoadReport(true);
+    try {
+      await apiClient.post(API_ENDPOINTS.TRAFFIC_INCIDENTS, {
+        type: opt.type,
+        severity: opt.severity,
+        title: opt.title,
+        description: `Live Waze-style report by ${user?.name || 'Traveler'}. Auto-expires in 45 min or tap Clear.`,
+        latitude: Number(loc.latitude),
+        longitude: Number(loc.longitude),
+      });
+      setShowRoadReportModal(false);
+      await refreshRoadIncidents();
+      if (activeTrip) {
+        lastRouteTripKeyRef.current = '';
+        setRouteRefreshTick((t) => t + 1);
+      }
+      Alert.alert(
+        `${opt.emoji} Road Alert Live`,
+        `${opt.title} is now shown on nearby maps & active trips will detour around it automatically.`
+      );
+    } catch (e) {
+      Alert.alert('Error', e.message || 'Could not report road incident.');
+    } finally {
+      setSubmittingRoadReport(false);
+    }
+  };
+
+  const handleClearRoadIncident = async (id) => {
+    if (!id) return;
+    try {
+      await apiClient.patch(API_ENDPOINTS.CLEAR_TRAFFIC_INCIDENT(id));
+      await refreshRoadIncidents();
+      if (activeTrip) {
+        lastRouteTripKeyRef.current = '';
+        setRouteRefreshTick((t) => t + 1);
+      }
+      Alert.alert('✅ Road Cleared', 'Traffic / incident cleared. Route corridor restored to green.');
+    } catch (e) {
+      Alert.alert('Clear Failed', e.message || 'Could not clear road incident.');
+    }
+  };
+
+  const handleStepPatrolApproach = async () => {
+    if (!responderTracker?.incidentId) return;
+    try {
+      const res = await apiClient.post(API_ENDPOINTS.RESPONDER_STEP(responderTracker.incidentId));
+      if (res?.data?.active) {
+        setResponderTracker(res.data);
+      }
+    } catch (_) {}
+  };
+
+  const SAVED_TAG_OPTIONS = [
+    { key: 'hotel', label: 'Hotel / Stay', emoji: '🏨', tag: 'safe' },
+    { key: 'college', label: 'College / Work', emoji: '🏫', tag: 'safe' },
+    { key: 'meeting', label: 'Meeting Point', emoji: '🤝', tag: 'safe' },
+    { key: 'caution', label: 'Caution Spot', emoji: '⚠️', tag: 'caution' },
+    { key: 'custom', label: 'Saved Spot', emoji: '📌', tag: 'custom' },
+  ];
+
+  const handleToggleMapLayer = () => {
+    const nextMode = mapLayerMode === 'street' ? 'satellite' : 'street';
+    setMapLayerMode(nextMode);
+    webViewRef.current?.injectJavaScript(`
+      if (typeof window.setMapLayer === 'function') {
+        window.setMapLayer('${nextMode}');
+      }
+      true;
+    `);
+  };
+
+  const inspectMapLocation = async (lat, lng, title = 'Selected Spot', flyToSpot = true) => {
+    const numLat = Number(lat);
+    const numLng = Number(lng);
+    if (!Number.isFinite(numLat) || !Number.isFinite(numLng)) return;
+
+    const matchedZone = checkPointInZones({ latitude: numLat, longitude: numLng }, safeZones);
+    const zType = String(matchedZone?.zone_type || '').toLowerCase();
+    const zoneRisk =
+      zType === 'restricted'
+        ? { level: 'RESTRICTED', label: `Restricted Zone (${matchedZone.name})`, color: '#ef4444' }
+        : zType === 'risky'
+        ? { level: 'CAUTION', label: `Caution / Risky Zone (${matchedZone.name})`, color: '#f59e0b' }
+        : { level: 'SAFE', label: matchedZone?.name ? `Verified Safe (${matchedZone.name})` : 'Safe Corridor', color: '#10b981' };
+
+    let distanceKm = null;
+    if (coords && Number.isFinite(coords.latitude) && Number.isFinite(coords.longitude)) {
+      distanceKm = safeHavenService.calculateDistanceKm(coords.latitude, coords.longitude, numLat, numLng);
+    }
+
+    setInspectedSpot({
+      latitude: numLat,
+      longitude: numLng,
+      title: title || `Spot (${numLat.toFixed(4)}, ${numLng.toFixed(4)})`,
+      zoneRisk,
+      distanceKm,
+      nearestPolice: null,
+      nearestHospital: null,
+    });
+    setLoadingSpotCheck(true);
+
+    webViewRef.current?.injectJavaScript(`
+      if (typeof window.setInspectedPin === 'function') {
+        window.setInspectedPin(${numLat}, ${numLng}, ${JSON.stringify(title || 'Checked Spot')}, ${JSON.stringify(zoneRisk.label)}, ${JSON.stringify(zoneRisk.color)}, ${flyToSpot ? 'true' : 'false'});
+      }
+      true;
+    `);
+
+    try {
+      const havens = await safeHavenService.getNearbySafeHavens({ latitude: numLat, longitude: numLng }, 8, 'all');
+      const pol = Array.isArray(havens) ? havens.find((h) => h.type === 'police') : null;
+      const hosp = Array.isArray(havens) ? havens.find((h) => h.type === 'hospital') : null;
+      setInspectedSpot((prev) =>
+        prev && Math.abs(prev.latitude - numLat) < 0.0001
+          ? { ...prev, nearestPolice: pol || null, nearestHospital: hosp || null }
+          : prev
+      );
+    } catch (_) {
+    } finally {
+      setLoadingSpotCheck(false);
+    }
+  };
+
+  const handleClearInspectedSpot = () => {
+    setInspectedSpot(null);
+    webViewRef.current?.injectJavaScript(`
+      if (typeof window.clearInspectedPin === 'function') {
+        window.clearInspectedPin();
+      }
+      true;
+    `);
+  };
+
+  const handleMapSearchChange = (text) => {
+    setMapSearchInput(text);
+    if (mapSearchTimer.current) clearTimeout(mapSearchTimer.current);
+    if (!text || text.trim().length < 2) {
+      setMapSearchSuggestions([]);
+      setLoadingMapSearch(false);
+      return;
+    }
+
+    const q = text.trim().toLowerCase();
+    const localHits = POPULAR_INDIAN_DESTINATIONS.filter((item) =>
+      `${item.name} ${item.displayName || ''} ${item.city || ''} ${item.state || ''}`.toLowerCase().includes(q)
+    );
+    if (localHits.length > 0) {
+      setMapSearchSuggestions(localHits.slice(0, 5));
+    }
+
+    setLoadingMapSearch(true);
+    mapSearchTimer.current = setTimeout(async () => {
+      try {
+        const items = await geocodingService.searchPlaces(text);
+        if (Array.isArray(items) && items.length > 0) {
+          setMapSearchSuggestions(items.slice(0, 6));
+        }
+      } catch (_) {
+      } finally {
+        setLoadingMapSearch(false);
+      }
+    }, 300);
+  };
+
+  const handleSelectMapSearchPlace = async (item) => {
+    const label = item.name || item.displayName || 'Searched Location';
+    setMapSearchInput(label);
+    setMapSearchSuggestions([]);
+    setLoadingMapSearch(false);
+
+    let lat = Number(item.latitude);
+    let lng = Number(item.longitude);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+      const resolved = await geocodingService.resolveCoordinates(item.displayName || label, coords).catch(() => null);
+      if (resolved) {
+        lat = resolved.latitude;
+        lng = resolved.longitude;
+      }
+    }
+    if (Number.isFinite(lat) && Number.isFinite(lng)) {
+      inspectMapLocation(lat, lng, label, true);
+    } else {
+      Alert.alert('Location Not Found', 'Could not locate coordinates for that place.');
+    }
+  };
+
+  const handleOpenSaveLabelModal = (targetCoords, defaultTitle = '') => {
+    const tLat = Number(targetCoords?.latitude);
+    const tLng = Number(targetCoords?.longitude);
+    if (!Number.isFinite(tLat) || !Number.isFinite(tLng)) {
+      Alert.alert('GPS Needed', 'Please wait for a GPS fix or tap/search a location on the map first.');
+      return;
+    }
+    setLabelCoordsTarget({ latitude: tLat, longitude: tLng });
+    setLabelTitleInput(defaultTitle);
+    setLabelTagInput('hotel');
+    setShowLabelModal(true);
+  };
+
+  const handleConfirmSaveLabel = async () => {
+    const cleanLabel = labelTitleInput.trim();
+    if (!cleanLabel) {
+      Alert.alert('Label Required', 'Please enter a name like "My Hotel" or "College Gate".');
+      return;
+    }
+    if (!labelCoordsTarget) return;
+    const tagOpt = SAVED_TAG_OPTIONS.find((o) => o.key === labelTagInput) || SAVED_TAG_OPTIONS[0];
+    const newEntry = {
+      id: `sp-${Date.now()}`,
+      label: cleanLabel,
+      category: tagOpt.key,
+      tag: tagOpt.tag,
+      emoji: tagOpt.emoji,
+      latitude: labelCoordsTarget.latitude,
+      longitude: labelCoordsTarget.longitude,
+      createdAt: new Date().toISOString(),
+    };
+    const next = [newEntry, ...savedPlaces];
+    setSavedPlaces(next);
+    await AsyncStorage.setItem(SAVED_PLACES_KEY, JSON.stringify(next)).catch(() => {});
+    setShowLabelModal(false);
+    setLabelTitleInput('');
+    Alert.alert('Saved to My Safe Spots', `${tagOpt.emoji} "${cleanLabel}" is now pinned on your Safety Map.`);
+  };
+
+  const handleDeleteSavedPlace = (id) => {
+    Alert.alert('Remove Saved Label', 'Remove this labeled spot from your map?', [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Remove',
+        style: 'destructive',
+        onPress: async () => {
+          const next = savedPlaces.filter((p) => p.id !== id);
+          setSavedPlaces(next);
+          await AsyncStorage.setItem(SAVED_PLACES_KEY, JSON.stringify(next)).catch(() => {});
+        },
+      },
+    ]);
+  };
+
+  const handleNavigateToPoint = (lat, lng, title) => {
+    if (!Number.isFinite(Number(lat)) || !Number.isFinite(Number(lng))) return;
+    navigation.navigate('InAppNavigation', {
+      facility: {
+        id: `spot-${Date.now()}`,
+        name: title || 'Pinned Destination',
+        latitude: Number(lat),
+        longitude: Number(lng),
+        type: 'spot',
+        phone: '112',
+        address: `${Number(lat).toFixed(5)}, ${Number(lng).toFixed(5)}`,
+      },
+      originCoords: coords,
+    });
+  };
+
+  const handleShareCoordinates = async (lat, lng, title = 'Pinned Location') => {
+    const link = `https://maps.google.com/?q=${Number(lat).toFixed(6)},${Number(lng).toFixed(6)}`;
+    const msg = `📍 ${title}\nLocation checked via RakshaSetu:\n${link}`;
+    try {
+      await Share.share({ title, message: msg, url: link });
+    } catch (_) {}
+  };
+
   // Handle messages dispatched from the Leaflet WebView
   const handleWebViewMessage = async (event) => {
     try {
@@ -726,6 +1457,12 @@ export default function SafetyMapScreen({ navigation }) {
           sendZonesToMap(safeZones);
         }
       } else if (data.type === 'MAP_CLICK') {
+        inspectMapLocation(data.lat, data.lng, 'Tapped Map Location', false);
+
+        // When Live GPS is active, keep real satellite GPS pin locked while inspecting tapped spot
+        if (isLiveTracking) {
+          return;
+        }
         const newCoords = {
           latitude: data.lat,
           longitude: data.lng,
@@ -745,6 +1482,11 @@ export default function SafetyMapScreen({ navigation }) {
 
         // Post location to backend
         locationService.syncLocationToServer(newCoords).catch(() => { });
+      } else if (data.type === 'SAVED_PLACE_CLICK') {
+        const sp = savedPlaces.find((p) => p.id === data.id);
+        if (sp) {
+          inspectMapLocation(sp.latitude, sp.longitude, `${sp.emoji} ${sp.label}`, true);
+        }
       } else if (data.type === 'REPORT_HAZARD') {
         handleLogHazardInZone(data.zoneName, data.zoneType);
 
@@ -764,6 +1506,8 @@ export default function SafetyMapScreen({ navigation }) {
         });
       } else if (data.type === 'SAFE_HAVEN_CALL') {
         safeHavenService.callFacility(data.phone);
+      } else if (data.type === 'CLEAR_ROAD_INCIDENT') {
+        handleClearRoadIncident(data.id);
       } else if (data.type === 'SAFE_HAVEN_CLICK') {
         setSelectedHavenId(data.id);
         setShowHavensDrawer(true);
@@ -868,7 +1612,7 @@ export default function SafetyMapScreen({ navigation }) {
 
   // Update map risk zones whenever zones list changes or map signals ready
   useEffect(() => {
-    if (mapReady && safeZones.length > 0) {
+    if (mapReady) {
       sendZonesToMap(safeZones);
     }
   }, [safeZones, mapReady, sendZonesToMap]);
@@ -1113,6 +1857,78 @@ export default function SafetyMapScreen({ navigation }) {
         </TouchableOpacity>
       </View>
 
+      {/* Real-Time Environmental Disaster Banner (Open-Meteo / USGS / NASA FIRMS / GDACS) */}
+      {Array.isArray(envScan?.hazards) && envScan.hazards.length > 0 && (
+        <View
+          style={[
+            styles.zoneBreachBanner,
+            {
+              backgroundColor: envScan.hazards[0].severity === 'critical' ? '#7f1d1d' : '#78350f',
+              borderColor: envScan.hazards[0].color || '#f59e0b',
+            },
+          ]}
+        >
+          <View style={{ flex: 1 }}>
+            <Text style={styles.zoneBreachTitle}>
+              {envScan.hazards[0].emoji} {envScan.hazards[0].title}
+            </Text>
+            <Text style={styles.zoneBreachText}>{envScan.hazards[0].message}</Text>
+          </View>
+          <TouchableOpacity
+            style={styles.callHelpBtn}
+            onPress={() => {
+              setActiveViewMode('map');
+              webViewRef.current?.injectJavaScript(`
+                if (typeof window.zoomToCoords === 'function') {
+                  window.zoomToCoords(${Number(envScan.hazards[0].latitude)}, ${Number(envScan.hazards[0].longitude)}, 15);
+                }
+                true;
+              `);
+            }}
+          >
+            <Text style={styles.callHelpBtnText}>Locate</Text>
+          </TouchableOpacity>
+        </View>
+      )}
+
+      {/* Real-Time IoT Disaster Alert Banner */}
+      {iotDisasterAlert ? (
+        <View style={[styles.zoneBreachBanner, { backgroundColor: '#7f1d1d', borderColor: '#ef4444' }]}>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.zoneBreachTitle}>
+              {iotDisasterAlert.title || '🚨 IOT DISASTER ALERT'}
+            </Text>
+            <Text style={styles.zoneBreachText}>
+              {iotDisasterAlert.reason || iotDisasterAlert.message}
+            </Text>
+          </View>
+          <TouchableOpacity
+            style={styles.callHelpBtn}
+            onPress={() => {
+              const lat = iotDisasterAlert.location?.latitude;
+              const lng = iotDisasterAlert.location?.longitude;
+              if (Number.isFinite(Number(lat)) && Number.isFinite(Number(lng))) {
+                setActiveViewMode('map');
+                webViewRef.current?.injectJavaScript(`
+                  if (typeof window.zoomToCoords === 'function') {
+                    window.zoomToCoords(${Number(lat)}, ${Number(lng)}, 15);
+                  }
+                  true;
+                `);
+              }
+            }}
+          >
+            <Text style={styles.callHelpBtnText}>Locate</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={[styles.callHelpBtn, { backgroundColor: 'rgba(255,255,255,0.2)', marginLeft: 6 }]}
+            onPress={() => setIotDisasterAlert(null)}
+          >
+            <Text style={styles.callHelpBtnText}>✕</Text>
+          </TouchableOpacity>
+        </View>
+      ) : null}
+
       {/* Restricted Area Warning Banner (Web Parity) */}
       {activeZoneAlert ? (
         <View style={styles.zoneBreachBanner}>
@@ -1131,9 +1947,142 @@ export default function SafetyMapScreen({ navigation }) {
         </View>
       ) : null}
 
+      {/* Live Police Responder Approach Tracker Banner (During Assigned SOS) */}
+      {responderTracker?.active && (
+        <View style={styles.responderBanner}>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.responderBannerTitle}>
+              🚓 {responderTracker.arrived ? 'Police Patrol Arrived!' : `Police En Route — Arriving in ~${responderTracker.etaMinutes} min`}
+            </Text>
+            <Text style={styles.responderBannerSub} numberOfLines={1}>
+              {responderTracker.officer?.name} ({responderTracker.officer?.station}) • {responderTracker.distanceMeters}m away
+            </Text>
+          </View>
+          <TouchableOpacity
+            style={[styles.callHelpBtn, { backgroundColor: '#0284c7', marginRight: 6 }]}
+            onPress={() => {
+              setActiveViewMode('map');
+              if (responderTracker.responderLocation) {
+                webViewRef.current?.injectJavaScript(`
+                  if (typeof window.zoomToCoords === 'function') {
+                    window.zoomToCoords(${responderTracker.responderLocation.latitude}, ${responderTracker.responderLocation.longitude}, 16);
+                  }
+                  true;
+                `);
+              }
+            }}
+          >
+            <Text style={styles.callHelpBtnText}>Track</Text>
+          </TouchableOpacity>
+          {!responderTracker.arrived && (
+            <TouchableOpacity
+              style={[styles.callHelpBtn, { backgroundColor: '#059669' }]}
+              onPress={handleStepPatrolApproach}
+            >
+              <Text style={styles.callHelpBtnText}>Step</Text>
+            </TouchableOpacity>
+          )}
+        </View>
+      )}
+
       {/* VIEW 1: Interactive Leaflet Map */}
       {activeViewMode === 'map' && (
         <View style={styles.mapContainer}>
+          {/* Floating Google Maps–Style Direct Map Search Bar */}
+          <View style={styles.mapSearchBoxWrap}>
+            <View style={styles.mapSearchRow}>
+              <Ionicons name="search" size={16} color="#38bdf8" style={{ marginRight: 8 }} />
+              <TextInput
+                style={styles.mapSearchInput}
+                placeholder="Search any place, hotel, street to inspect safety..."
+                placeholderTextColor={Colors.textMuted}
+                value={mapSearchInput}
+                onChangeText={handleMapSearchChange}
+                returnKeyType="search"
+                onSubmitEditing={() => {
+                  if (mapSearchSuggestions[0]) handleSelectMapSearchPlace(mapSearchSuggestions[0]);
+                }}
+              />
+              {loadingMapSearch && <ActivityIndicator size="small" color="#38bdf8" style={{ marginRight: 6 }} />}
+              {mapSearchInput ? (
+                <TouchableOpacity
+                  onPress={() => {
+                    setMapSearchInput('');
+                    setMapSearchSuggestions([]);
+                    handleClearInspectedSpot();
+                  }}
+                >
+                  <Ionicons name="close-circle" size={18} color={Colors.textSecondary} />
+                </TouchableOpacity>
+              ) : (
+                <TouchableOpacity
+                  style={styles.labelCurrentQuickBtn}
+                  onPress={() => handleOpenSaveLabelModal(coords, '')}
+                >
+                  <Ionicons name="bookmark-outline" size={13} color="#c084fc" />
+                  <Text style={styles.labelCurrentQuickText}>+ Label GPS</Text>
+                </TouchableOpacity>
+              )}
+            </View>
+
+            {mapSearchSuggestions.length > 0 && (
+              <View style={styles.mapSuggestionsDropdown}>
+                {mapSearchSuggestions.map((item, idx) => (
+                  <TouchableOpacity
+                    key={`msug-${idx}`}
+                    style={[
+                      styles.mapSuggestionRow,
+                      idx === mapSearchSuggestions.length - 1 && { borderBottomWidth: 0 },
+                    ]}
+                    onPress={() => handleSelectMapSearchPlace(item)}
+                  >
+                    <Ionicons name="location" size={15} color="#38bdf8" style={{ marginRight: 8 }} />
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.suggestionTitle} numberOfLines={1}>
+                        {item.name}
+                      </Text>
+                      <Text style={styles.suggestionSubtitle} numberOfLines={1}>
+                        {item.displayName || [item.city, item.state, 'India'].filter(Boolean).join(', ')}
+                      </Text>
+                    </View>
+                  </TouchableOpacity>
+                ))}
+              </View>
+            )}
+
+            {/* Persistent Saved Safe Spots Chips */}
+            {savedPlaces.length > 0 && (
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.savedPlacesStrip}
+              >
+                {savedPlaces.map((sp) => (
+                  <View key={sp.id} style={styles.savedPlaceChip}>
+                    <TouchableOpacity
+                      style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}
+                      onPress={() => inspectMapLocation(sp.latitude, sp.longitude, `${sp.emoji} ${sp.label}`, true)}
+                    >
+                      <Text style={styles.savedPlaceChipText}>
+                        {sp.emoji} {sp.label}
+                      </Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={styles.savedBackBtn}
+                      onPress={() => handleNavigateToPoint(sp.latitude, sp.longitude, `${sp.emoji} ${sp.label}`)}
+                    >
+                      <Ionicons name="navigate" size={11} color="#fff" />
+                      <Text style={styles.savedBackBtnText}>Go</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity onPress={() => handleDeleteSavedPlace(sp.id)}>
+                      <Ionicons name="close" size={13} color="#94a3b8" />
+                    </TouchableOpacity>
+                  </View>
+                ))}
+              </ScrollView>
+            )}
+          </View>
+
           {/* Map Controls Bar (Web Parity) */}
           <View style={styles.mapControlsBar}>
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.controlsScroll}>
@@ -1228,6 +2177,35 @@ export default function SafetyMapScreen({ navigation }) {
                 </Text>
               </TouchableOpacity>
 
+              <TouchableOpacity
+                style={[styles.controlChip, mapLayerMode === 'satellite' && styles.controlChipActive]}
+                onPress={handleToggleMapLayer}
+              >
+                <Ionicons
+                  name={mapLayerMode === 'satellite' ? 'layers' : 'earth-outline'}
+                  size={13}
+                  color={mapLayerMode === 'satellite' ? Colors.white : '#34d399'}
+                />
+                <Text
+                  style={[
+                    styles.controlChipText,
+                    mapLayerMode === 'satellite' ? styles.controlChipTextActive : { color: '#34d399' },
+                  ]}
+                >
+                  {mapLayerMode === 'satellite' ? '🛰️ Satellite ON' : '🛰️ Satellite'}
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={[styles.controlChip, { borderColor: '#f59e0b' }]}
+                onPress={() => setShowRoadReportModal(true)}
+              >
+                <Ionicons name="warning-outline" size={13} color="#fbbf24" />
+                <Text style={[styles.controlChipText, { color: '#fbbf24' }]}>
+                  🚦 Report Road ({roadIncidents.length})
+                </Text>
+              </TouchableOpacity>
+
               <TouchableOpacity style={styles.controlChip} onPress={loadMapData}>
                 <Ionicons name="refresh" size={13} color={Colors.textSecondary} />
                 <Text style={styles.controlChipText}>Sync</Text>
@@ -1303,8 +2281,21 @@ export default function SafetyMapScreen({ navigation }) {
 
             {/* Click Map Hint Badge */}
             <View style={styles.mapHintBadge}>
-              <Text style={styles.mapHintText}>👉 Tap anywhere on map to pin custom location</Text>
+              <Text style={styles.mapHintText}>👉 Tap any spot on map to check area safety or add label</Text>
             </View>
+
+            {/* Satellite / Street Quick Switcher Floating Button */}
+            <TouchableOpacity
+              style={styles.floatingLayerBtn}
+              onPress={handleToggleMapLayer}
+              activeOpacity={0.85}
+            >
+              <Ionicons
+                name={mapLayerMode === 'satellite' ? 'map' : 'earth'}
+                size={18}
+                color={Colors.white}
+              />
+            </TouchableOpacity>
 
             {/* Center GPS Floating FAB */}
             <TouchableOpacity
@@ -1353,6 +2344,24 @@ export default function SafetyMapScreen({ navigation }) {
                 </TouchableOpacity>
               </View>
 
+              <TouchableOpacity
+                style={styles.activeTripShadowBtn}
+                onPress={() => handleShareActiveTripShadow()}
+                disabled={sharingShadow}
+                activeOpacity={0.85}
+              >
+                {sharingShadow ? (
+                  <ActivityIndicator size="small" color="#e0f2fe" />
+                ) : (
+                  <>
+                    <Ionicons name="shield-checkmark-outline" size={15} color="#38bdf8" style={{ marginRight: 6 }} />
+                    <Text style={styles.activeTripShadowBtnText}>
+                      {activeTrip?.shadowActive ? '🛡️ Reshare Trip Shadow (Family Link)' : '🛡️ Share Trip Shadow (No App)'}
+                    </Text>
+                  </>
+                )}
+              </TouchableOpacity>
+
               {tripRouteData?.hazardAvoidanceActive && (
                 <View style={styles.activeTripDetourBanner}>
                   <Ionicons name="shield-checkmark" size={14} color="#f59e0b" />
@@ -1369,6 +2378,116 @@ export default function SafetyMapScreen({ navigation }) {
                   </Text>
                 </View>
               )}
+            </View>
+          )}
+
+          {/* Pre-Visit Area Safety Check Card (On Search / Map Tap / Saved Place Tap) */}
+          {inspectedSpot && (
+            <View style={styles.inspectCard}>
+              <View style={styles.inspectHeader}>
+                <View style={{ flex: 1, paddingRight: 8 }}>
+                  <Text style={styles.inspectTitle} numberOfLines={1}>
+                    📍 {inspectedSpot.title}
+                  </Text>
+                  <Text style={styles.inspectMeta}>
+                    {inspectedSpot.latitude.toFixed(5)}, {inspectedSpot.longitude.toFixed(5)}
+                    {inspectedSpot.distanceKm != null
+                      ? ` • ${
+                          inspectedSpot.distanceKm < 1
+                            ? `${Math.round(inspectedSpot.distanceKm * 1000)}m`
+                            : `${inspectedSpot.distanceKm.toFixed(1)} km`
+                        } from you`
+                      : ''}
+                  </Text>
+                </View>
+                <View
+                  style={[
+                    styles.inspectRiskBadge,
+                    {
+                      backgroundColor: `${inspectedSpot.zoneRisk?.color || '#10b981'}24`,
+                      borderColor: inspectedSpot.zoneRisk?.color || '#10b981',
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.inspectRiskText,
+                      { color: inspectedSpot.zoneRisk?.color || '#10b981' },
+                    ]}
+                  >
+                    {inspectedSpot.zoneRisk?.level || 'SAFE'}
+                  </Text>
+                </View>
+                <TouchableOpacity onPress={handleClearInspectedSpot} style={{ marginLeft: 8 }}>
+                  <Ionicons name="close-circle" size={20} color="#94a3b8" />
+                </TouchableOpacity>
+              </View>
+
+              <Text style={styles.inspectZoneDesc}>
+                🛡️ Zone Status: {inspectedSpot.zoneRisk?.label || 'Safe Corridor'}
+              </Text>
+
+              {loadingSpotCheck ? (
+                <Text style={styles.inspectHavenLine}>Checking nearest police & hospital to this spot...</Text>
+              ) : (
+                <View style={{ marginTop: 4, gap: 2 }}>
+                  <Text style={styles.inspectHavenLine} numberOfLines={1}>
+                    👮 Police:{' '}
+                    {inspectedSpot.nearestPolice
+                      ? `${inspectedSpot.nearestPolice.name} (${inspectedSpot.nearestPolice.distanceFormatted || ''})`
+                      : '112 Helpline Active'}
+                  </Text>
+                  <Text style={styles.inspectHavenLine} numberOfLines={1}>
+                    🏥 Hospital:{' '}
+                    {inspectedSpot.nearestHospital
+                      ? `${inspectedSpot.nearestHospital.name} (${inspectedSpot.nearestHospital.distanceFormatted || ''})`
+                      : 'Emergency Care Nearby'}
+                  </Text>
+                </View>
+              )}
+
+              <View style={styles.inspectActionsRow}>
+                <TouchableOpacity
+                  style={[styles.inspectActionBtn, { backgroundColor: '#0284c7' }]}
+                  onPress={() =>
+                    handleNavigateToPoint(
+                      inspectedSpot.latitude,
+                      inspectedSpot.longitude,
+                      inspectedSpot.title
+                    )
+                  }
+                >
+                  <Ionicons name="navigate" size={13} color="#fff" />
+                  <Text style={styles.inspectActionBtnText}>Directions</Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={[styles.inspectActionBtn, { backgroundColor: '#7c3aed' }]}
+                  onPress={() =>
+                    handleOpenSaveLabelModal(
+                      { latitude: inspectedSpot.latitude, longitude: inspectedSpot.longitude },
+                      inspectedSpot.title === 'Tapped Map Location' ? '' : inspectedSpot.title
+                    )
+                  }
+                >
+                  <Ionicons name="bookmark" size={13} color="#fff" />
+                  <Text style={styles.inspectActionBtnText}>Add Label</Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={[styles.inspectActionBtn, { backgroundColor: '#059669' }]}
+                  onPress={() =>
+                    handleShareCoordinates(
+                      inspectedSpot.latitude,
+                      inspectedSpot.longitude,
+                      inspectedSpot.title
+                    )
+                  }
+                >
+                  <Ionicons name="share-social" size={13} color="#fff" />
+                  <Text style={styles.inspectActionBtnText}>Share</Text>
+                </TouchableOpacity>
+              </View>
             </View>
           )}
 
@@ -2115,6 +3234,161 @@ export default function SafetyMapScreen({ navigation }) {
         </View>
       </Modal>
 
+      {/* Waze-Style Report Road Incident Modal */}
+      <Modal
+        visible={showRoadReportModal}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setShowRoadReportModal(false)}
+      >
+        <View style={styles.labelModalOverlay}>
+          <View style={styles.labelModalCard}>
+            <View style={styles.modalHeader}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.modalTitle}>🚦 Report Live Road Incident</Text>
+                <Text style={styles.modalSubtitle}>
+                  Marks road Red/Amber for travelers & auto-detours active trips
+                </Text>
+              </View>
+              <TouchableOpacity
+                style={styles.modalCloseBtn}
+                onPress={() => setShowRoadReportModal(false)}
+              >
+                <Ionicons name="close" size={20} color="#cbd5e1" />
+              </TouchableOpacity>
+            </View>
+
+            <View style={{ gap: 8 }}>
+              {ROAD_REPORT_OPTIONS.map((opt) => (
+                <TouchableOpacity
+                  key={opt.type}
+                  style={[
+                    styles.roadOptionBtn,
+                    { borderColor: opt.severity === 'red' ? 'rgba(239,68,68,0.45)' : 'rgba(245,158,11,0.45)' },
+                  ]}
+                  onPress={() => handleReportRoadIncident(opt)}
+                  disabled={submittingRoadReport}
+                >
+                  <Text style={{ fontSize: 18 }}>{opt.emoji}</Text>
+                  <View style={{ flex: 1 }}>
+                    <Text style={{ color: '#f8fafc', fontWeight: '800', fontSize: 13 }}>{opt.title}</Text>
+                    <Text style={{ color: '#94a3b8', fontSize: 11 }}>
+                      Marks segment {opt.severity.toUpperCase()} • Tap pin to clear anytime
+                    </Text>
+                  </View>
+                  <Ionicons name="chevron-forward" size={16} color="#94a3b8" />
+                </TouchableOpacity>
+              ))}
+            </View>
+
+            {roadIncidents.length > 0 && (
+              <View style={{ marginTop: 14 }}>
+                <Text style={styles.inputLabel}>ACTIVE ROAD INCIDENTS ({roadIncidents.length})</Text>
+                {roadIncidents.slice(0, 3).map((inc) => (
+                  <View key={inc._id} style={styles.activeRoadRow}>
+                    <Text style={{ color: '#e2e8f0', fontSize: 12, flex: 1 }} numberOfLines={1}>
+                      {inc.title}
+                    </Text>
+                    <TouchableOpacity
+                      style={styles.clearRoadMiniBtn}
+                      onPress={() => handleClearRoadIncident(inc._id)}
+                    >
+                      <Text style={{ color: '#fff', fontSize: 11, fontWeight: '800' }}>✅ Clear</Text>
+                    </TouchableOpacity>
+                  </View>
+                ))}
+              </View>
+            )}
+          </View>
+        </View>
+      </Modal>
+      <Modal
+        visible={showLabelModal}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setShowLabelModal(false)}
+      >
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+          style={styles.labelModalOverlay}
+        >
+          <View style={styles.labelModalCard}>
+            <View style={styles.modalHeader}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.modalTitle}>🏷️ Label & Save Location</Text>
+                <Text style={styles.modalSubtitle}>Pin this spot to My Safe Spots on your map</Text>
+              </View>
+              <TouchableOpacity
+                style={styles.modalCloseBtn}
+                onPress={() => setShowLabelModal(false)}
+              >
+                <Ionicons name="close" size={20} color="#cbd5e1" />
+              </TouchableOpacity>
+            </View>
+
+            <Text style={styles.inputLabel}>PLACE NAME</Text>
+            <TextInput
+              style={styles.textInput}
+              placeholder="e.g., My Hotel, Main Gate, Parking Spot..."
+              placeholderTextColor="#64748b"
+              value={labelTitleInput}
+              onChangeText={setLabelTitleInput}
+            />
+
+            <Text style={[styles.inputLabel, { marginTop: 14 }]}>CATEGORY TAG</Text>
+            <View style={styles.quickChipsWrap}>
+              {SAVED_TAG_OPTIONS.map((opt) => (
+                <TouchableOpacity
+                  key={opt.key}
+                  style={[
+                    styles.quickChip,
+                    labelTagInput === opt.key && {
+                      backgroundColor: '#0284c7',
+                      borderColor: '#38bdf8',
+                    },
+                  ]}
+                  onPress={() => setLabelTagInput(opt.key)}
+                >
+                  <Text
+                    style={[
+                      styles.quickChipText,
+                      labelTagInput === opt.key && { color: '#ffffff' },
+                    ]}
+                  >
+                    {opt.emoji} {opt.label}
+                  </Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+
+            {labelCoordsTarget && (
+              <View style={styles.labelCoordsPill}>
+                <Ionicons name="location" size={13} color="#38bdf8" />
+                <Text style={styles.labelCoordsText}>
+                  {labelCoordsTarget.latitude.toFixed(5)}, {labelCoordsTarget.longitude.toFixed(5)}
+                </Text>
+              </View>
+            )}
+
+            <View style={styles.labelModalActions}>
+              <TouchableOpacity
+                style={styles.labelCancelBtn}
+                onPress={() => setShowLabelModal(false)}
+              >
+                <Text style={styles.labelCancelBtnText}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.registerTripSubmitBtn, { flex: 1, marginTop: 0, marginBottom: 0 }]}
+                onPress={handleConfirmSaveLabel}
+              >
+                <Ionicons name="bookmark" size={16} color="#fff" style={{ marginRight: 6 }} />
+                <Text style={styles.registerTripSubmitText}>Save Spot</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+
       <View style={{ height: 35 }} />
     </ScrollView>
   );
@@ -2173,6 +3447,23 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '800',
     color: '#ffffff',
+  },
+  activeTripShadowBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: 8,
+    backgroundColor: 'rgba(2, 132, 199, 0.22)',
+    borderWidth: 1,
+    borderColor: 'rgba(56, 189, 248, 0.45)',
+    borderRadius: 8,
+    paddingVertical: 8,
+    paddingHorizontal: 10,
+  },
+  activeTripShadowBtnText: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: '#e0f2fe',
   },
   activeTripDetourBanner: {
     flexDirection: 'row',
@@ -3320,5 +4611,336 @@ const styles = StyleSheet.create({
     color: Colors.white,
     fontSize: 11,
     fontWeight: '700',
+  },
+  mapSearchBoxWrap: {
+    paddingHorizontal: 10,
+    paddingTop: 10,
+    paddingBottom: 6,
+    backgroundColor: '#0f172a',
+    borderBottomWidth: 1,
+    borderBottomColor: 'rgba(255,255,255,0.06)',
+  },
+  mapSearchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: 'rgba(30, 41, 59, 0.95)',
+    borderWidth: 1,
+    borderColor: 'rgba(56, 189, 248, 0.35)',
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+  },
+  mapSearchInput: {
+    flex: 1,
+    color: '#ffffff',
+    fontSize: 12.5,
+    paddingVertical: 2,
+  },
+  labelCurrentQuickBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: 'rgba(168, 85, 247, 0.16)',
+    borderWidth: 1,
+    borderColor: 'rgba(192, 132, 252, 0.45)',
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 8,
+  },
+  labelCurrentQuickText: {
+    color: '#e9d5ff',
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  mapSuggestionsDropdown: {
+    marginTop: 6,
+    backgroundColor: '#1e293b',
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: 'rgba(56, 189, 248, 0.35)',
+    overflow: 'hidden',
+  },
+  mapSuggestionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 9,
+    paddingHorizontal: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: 'rgba(255,255,255,0.06)',
+  },
+  savedPlacesStrip: {
+    paddingTop: 8,
+    paddingBottom: 2,
+    gap: 8,
+  },
+  savedPlaceChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    backgroundColor: 'rgba(30, 41, 59, 0.95)',
+    borderWidth: 1,
+    borderColor: 'rgba(168, 85, 247, 0.4)',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 16,
+  },
+  savedPlaceChipText: {
+    color: '#f8fafc',
+    fontSize: 11.5,
+    fontWeight: '700',
+  },
+  savedBackBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    backgroundColor: '#0284c7',
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    borderRadius: 10,
+  },
+  savedBackBtnText: {
+    color: '#ffffff',
+    fontSize: 10.5,
+    fontWeight: '800',
+  },
+  floatingLayerBtn: {
+    position: 'absolute',
+    right: 14,
+    bottom: 66,
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: '#0f172a',
+    borderWidth: 1,
+    borderColor: 'rgba(56, 189, 248, 0.5)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.3,
+    shadowRadius: 5,
+    elevation: 4,
+  },
+  inspectCard: {
+    backgroundColor: '#0f172a',
+    borderTopWidth: 1,
+    borderTopColor: 'rgba(56, 189, 248, 0.3)',
+    borderBottomWidth: 1,
+    borderBottomColor: 'rgba(56, 189, 248, 0.3)',
+    padding: 12,
+  },
+  inspectHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  inspectTitle: {
+    color: '#ffffff',
+    fontSize: 13.5,
+    fontWeight: '800',
+  },
+  inspectMeta: {
+    color: '#94a3b8',
+    fontSize: 11,
+    marginTop: 2,
+  },
+  inspectRiskBadge: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 10,
+    borderWidth: 1,
+  },
+  inspectRiskText: {
+    fontSize: 10.5,
+    fontWeight: '800',
+  },
+  inspectZoneDesc: {
+    color: '#cbd5e1',
+    fontSize: 11.5,
+    fontWeight: '700',
+    marginTop: 6,
+  },
+  inspectHavenLine: {
+    color: '#94a3b8',
+    fontSize: 11.5,
+    marginTop: 2,
+  },
+  inspectActionsRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 10,
+  },
+  inspectActionBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    paddingVertical: 8,
+    borderRadius: 8,
+  },
+  inspectActionBtnText: {
+    color: '#ffffff',
+    fontSize: 11.5,
+    fontWeight: '700',
+  },
+  labelModalOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(2, 6, 23, 0.82)',
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 18,
+  },
+  labelModalCard: {
+    width: '100%',
+    maxWidth: 420,
+    backgroundColor: '#1e293b',
+    borderRadius: 20,
+    padding: 20,
+    borderWidth: 1,
+    borderColor: 'rgba(56, 189, 248, 0.35)',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 10 },
+    shadowOpacity: 0.45,
+    shadowRadius: 18,
+    elevation: 10,
+  },
+  labelCoordsPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: 'rgba(15, 23, 42, 0.75)',
+    borderWidth: 1,
+    borderColor: 'rgba(56, 189, 248, 0.2)',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+    marginTop: 10,
+    marginBottom: 16,
+  },
+  labelCoordsText: {
+    color: '#94a3b8',
+    fontSize: 11.5,
+    fontWeight: '600',
+  },
+  labelModalActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  labelCancelBtn: {
+    paddingVertical: 12,
+    paddingHorizontal: 16,
+    borderRadius: 10,
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+  },
+  labelCancelBtnText: {
+    color: '#cbd5e1',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  envTelemetryStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: '#0f172a',
+    marginHorizontal: 14,
+    marginBottom: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: 'rgba(56, 189, 248, 0.25)',
+  },
+  envTelemetryTitle: {
+    color: '#f8fafc',
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  envTelemetrySub: {
+    color: '#94a3b8',
+    fontSize: 10.5,
+    marginTop: 2,
+  },
+  envLevelPill: {
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 12,
+    borderWidth: 1,
+  },
+  envLevelText: {
+    fontSize: 11,
+    fontWeight: '800',
+  },
+  envModalSection: {
+    backgroundColor: 'rgba(15, 23, 42, 0.78)',
+    borderWidth: 1,
+    borderColor: 'rgba(148, 163, 184, 0.2)',
+    borderRadius: 12,
+    padding: 12,
+    marginBottom: 12,
+  },
+  envRowText: {
+    color: '#e2e8f0',
+    fontSize: 12.5,
+    lineHeight: 20,
+    fontWeight: '600',
+  },
+  envHazardItem: {
+    backgroundColor: 'rgba(239, 68, 68, 0.1)',
+    borderWidth: 1,
+    borderColor: 'rgba(239, 68, 68, 0.3)',
+    borderRadius: 8,
+    padding: 9,
+    marginTop: 6,
+  },
+  responderBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#1e3a8a',
+    borderWidth: 1,
+    borderColor: '#38bdf8',
+    marginHorizontal: 14,
+    marginBottom: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: 12,
+  },
+  responderBannerTitle: {
+    color: '#ffffff',
+    fontSize: 12.5,
+    fontWeight: '800',
+  },
+  responderBannerSub: {
+    color: '#bae6fd',
+    fontSize: 11,
+    marginTop: 2,
+  },
+  roadOptionBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: 'rgba(15, 23, 42, 0.85)',
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  activeRoadRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: 'rgba(15, 23, 42, 0.7)',
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 8,
+    marginBottom: 6,
+  },
+  clearRoadMiniBtn: {
+    backgroundColor: '#059669',
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 6,
   },
 });
