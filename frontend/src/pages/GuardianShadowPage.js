@@ -184,8 +184,10 @@ export default function GuardianShadowPage() {
           <div style={{ height: 430 }}>
             <MapContainer center={center} zoom={13} style={{ width: "100%", height: "100%" }}>
               <TileLayer
-                url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-                attribution="&copy; OpenStreetMap contributors"
+                url="https://mt{s}.google.com/vt/lyrs=m&x={x}&y={y}&z={z}"
+                subdomains={["0", "1", "2", "3"]}
+                maxZoom={21}
+                attribution="&copy; Google Maps"
               />
               <AutoFitBounds currentLocation={cur} destCoords={dest} />
               {cur && (

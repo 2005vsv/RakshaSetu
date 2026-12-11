@@ -76,19 +76,18 @@ jobs:
         uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/heads/main')
         with:
-          tag_name: v1.0.4
-          name: "RakshaSetu Tourist Safety v1.0.4 Standalone Android APK"
+          tag_name: v1.0.5
+          name: "RakshaSetu Tourist Safety v1.0.5 Standalone Android APK"
           body: |
             ### 🛡️ RakshaSetu - Standalone Android Application (.apk)
 
-            **Official Project Submission Build v1.0.4**
+            **Official Project Submission Build v1.0.5**
 
             #### ✨ Key Features in this Build:
-            - 🔔 **Real-Time Background Alerts:** Receives IoT disaster warnings, geofence alerts, announcements & Police dispatch updates even when the app is closed.
-            - 🛰️ **Weather & Multi-Source Disaster Radar:** Open-Meteo storms/fog/ghat landslides, floods, USGS earthquakes & fire-weather detection.
-            - 🚦 **Live Red/Amber/Green Road Traffic & Auto-Detour:** Crowd speed-drop jam detection, Waze-style incident pins & live Police approach ETA.
-            - 🛡️ **Guardian Angel Family Shadow & Low Battery Beacon:** Temporary encrypted live tracking browser link & automatic final position beacon at <= 5% battery.
-            - 🗺️ **Safety Map Search, Saved Labels & Satellite Imagery:** Instant place search, saved spots & pre-visit area safety checker.
+            - 🗺️ **Google Maps Road & Hybrid Satellite Layers:** Full Google Maps buildings, hotels, shops, landmarks & road labels on all maps.
+            - 🔍 **Multi-Engine Place Search:** Instant location-biased autocomplete powered by Photon, Open-Meteo Geo & Nominatim.
+            - 🌦️ **Live Weather & Disaster Radar (with Direct Device Fallback):** Reliable real-time temperature, humidity, storms, ghat landslides, floods & USGS earthquakes.
+            - 🔔 **Real-Time Background Alerts:** Receives IoT disasters, geofence zones, announcements & Police dispatch updates even when the app is closed.
 
             #### 📲 Installation Instructions:
             1. Download `RakshaSetu.apk` directly onto your Android device.

@@ -767,7 +767,12 @@ function TouristMap({ user, trips = [], load, currentLocation, setCurrentLocatio
           <MapContainer className="tourist-map" center={defaultCenter} zoom={13} scrollWheelZoom>
             <SetMapView center={viewState?.center || defaultCenter} zoom={viewState?.zoom} bounds={viewState?.bounds} />
             <MapClickHandler onLocationSelect={onMapClick} />
-            <TileLayer attribution="&copy; OpenStreetMap contributors" url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" />
+            <TileLayer
+              attribution="&copy; Google Maps"
+              url="https://mt{s}.google.com/vt/lyrs=m&x={x}&y={y}&z={z}"
+              subdomains={["0", "1", "2", "3"]}
+              maxZoom={21}
+            />
             {tripRoute?.geometry?.coordinates ? (
               <>
                 <Polyline

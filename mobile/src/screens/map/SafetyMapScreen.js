@@ -34,6 +34,7 @@ import { STATIC_LEAFLET_HTML } from './leafletTemplate';
 import geocodingService, { POPULAR_INDIAN_DESTINATIONS } from '../../services/geocodingService';
 import { shareTripShadow, promptShadowLinkActions } from '../../services/tripShadowHelper';
 import notificationService from '../../services/notificationService';
+import { scanEnvironmentalHazards } from '../../services/weatherHazardService';
 
 const { width } = Dimensions.get('window');
 const RADAR_SIZE = Math.min(width - 40, 280);
@@ -834,8 +835,8 @@ export default function SafetyMapScreen({ navigation }) {
     setLoadingDestSearch(true);
     destSearchTimer.current = setTimeout(async () => {
       try {
-        const items = await geocodingService.searchPlaces(text);
-        if (Array.isArray(items) && items.length > 0) {
+        const items = await geocodingService.searchPlaces(text, coords);
+        if (Array.isArray(items)) {
           setDestSuggestions(items);
         }
       } catch (_) {
@@ -866,8 +867,8 @@ export default function SafetyMapScreen({ navigation }) {
     setLoadingStartSearch(true);
     startSearchTimer.current = setTimeout(async () => {
       try {
-        const items = await geocodingService.searchPlaces(text);
-        if (Array.isArray(items) && items.length > 0) {
+        const items = await geocodingService.searchPlaces(text, coords);
+        if (Array.isArray(items)) {
           setStartSuggestions(items);
         }
       } catch (_) {
@@ -1080,20 +1081,13 @@ export default function SafetyMapScreen({ navigation }) {
   }, [mapReady, savedPlaces]);
 
   const fetchEnvironmentalHazards = useCallback(async (targetCoords = null, scenario = '') => {
-    const loc = targetCoords || coords;
-    if (!loc || !Number.isFinite(Number(loc.latitude)) || !Number.isFinite(Number(loc.longitude))) {
-      return;
-    }
     try {
       const destC = tripEndpointsRef.current?.destCoords;
-      const params = {
-        lat: Number(loc.latitude),
-        lng: Number(loc.longitude),
-        ...(destC?.latitude && destC?.longitude ? { destLat: destC.latitude, destLng: destC.longitude } : {}),
-        ...(scenario ? { scenario } : {}),
-      };
-      const res = await apiClient.get(API_ENDPOINTS.HAZARDS_LIVE, { params, timeout: 14000 });
-      const data = res.data;
+      const data = await scanEnvironmentalHazards({
+        coords: targetCoords || coords,
+        destCoords: destC,
+        scenario,
+      });
       if (data?.success) {
         setEnvScan(data);
         const hzList = Array.isArray(data.hazards) ? data.hazards : [];
@@ -1323,20 +1317,22 @@ export default function SafetyMapScreen({ navigation }) {
     );
     if (localHits.length > 0) {
       setMapSearchSuggestions(localHits.slice(0, 5));
+    } else {
+      setMapSearchSuggestions([]);
     }
 
     setLoadingMapSearch(true);
     mapSearchTimer.current = setTimeout(async () => {
       try {
-        const items = await geocodingService.searchPlaces(text);
-        if (Array.isArray(items) && items.length > 0) {
-          setMapSearchSuggestions(items.slice(0, 6));
+        const items = await geocodingService.searchPlaces(text, coords);
+        if (Array.isArray(items)) {
+          setMapSearchSuggestions(items.slice(0, 8));
         }
       } catch (_) {
       } finally {
         setLoadingMapSearch(false);
       }
-    }, 300);
+    }, 260);
   };
 
   const handleSelectMapSearchPlace = async (item) => {

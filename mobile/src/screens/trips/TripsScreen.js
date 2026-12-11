@@ -81,8 +81,8 @@ export default function TripsScreen({ navigation }) {
     startTimer.current = setTimeout(async () => {
       try {
         const results = await geocodingService.searchPlaces(text);
-        if (Array.isArray(results) && results.length > 0) {
-          setStartSuggestions(results.slice(0, 5));
+        if (Array.isArray(results)) {
+          setStartSuggestions(results.slice(0, 8));
         }
       } catch (_) {
       } finally {
@@ -113,8 +113,8 @@ export default function TripsScreen({ navigation }) {
     destTimer.current = setTimeout(async () => {
       try {
         const results = await geocodingService.searchPlaces(text);
-        if (Array.isArray(results) && results.length > 0) {
-          setDestSuggestions(results.slice(0, 5));
+        if (Array.isArray(results)) {
+          setDestSuggestions(results.slice(0, 8));
         }
       } catch (_) {
       } finally {

@@ -1293,75 +1293,145 @@ router.get('/safe-havens', async (req, res) => {
  * Pan-India place search and geocoding suggestions (Google Maps style autocomplete)
  * Query params: q (search term), limit (default: 6)
  */
+function fetchJsonRemote(url, headers = {}, timeoutMs = 4500) {
+  return new Promise((resolve) => {
+    const reqH = https.get(url, { headers, timeout: timeoutMs }, (resH) => {
+      let data = '';
+      resH.on('data', (c) => (data += c));
+      resH.on('end', () => {
+        try {
+          if (resH.statusCode >= 200 && resH.statusCode < 300) {
+            resolve(JSON.parse(data));
+            return;
+          }
+        } catch (_) {}
+        resolve(null);
+      });
+    });
+    reqH.on('error', () => resolve(null));
+    reqH.on('timeout', () => {
+      reqH.destroy();
+      resolve(null);
+    });
+  });
+}
+
 router.get('/search', async (req, res) => {
   try {
     const q = String(req.query.q || '').trim();
-    const limit = Math.min(10, Math.max(1, Number(req.query.limit) || 6));
+    const limit = Math.min(10, Math.max(1, Number(req.query.limit) || 8));
+    const biasLat = Number(req.query.lat);
+    const biasLng = Number(req.query.lng);
+    const hasBias = Number.isFinite(biasLat) && Number.isFinite(biasLng);
 
     if (!q || q.length < 2) {
       return res.json({ success: true, suggestions: [] });
     }
 
-    // Query OpenStreetMap Nominatim with rich address details (Google Maps style autocomplete)
+    const photonUrl =
+      `https://photon.komoot.io/api/?q=${encodeURIComponent(q)}&limit=${limit}&lang=en&bbox=68.0,6.5,97.5,37.5` +
+      (hasBias ? `&lat=${biasLat}&lon=${biasLng}` : '');
     const nominatimUrl = `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(q)}&limit=${limit}&addressdetails=1&countrycodes=in`;
-    
-    const results = await new Promise((resolve) => {
-      const reqH = https.get(
+    const openMeteoGeoUrl = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(q)}&count=${limit}&language=en&format=json`;
+
+    const [photonJson, nominatimJson, omGeoJson] = await Promise.all([
+      fetchJsonRemote(photonUrl, { 'User-Agent': 'RakshaSetuSafetyApp/1.0' }, 4500),
+      fetchJsonRemote(
         nominatimUrl,
         {
-          headers: {
-            'User-Agent': 'RakshaSetuSafetyApp/1.0 (contact@rakshasetu.org)',
-            'Accept-Language': 'en-IN,en;q=0.9',
-          },
-          timeout: 4500,
+          'User-Agent': 'RakshaSetuSafetyApp/1.0 (contact@rakshasetu.org)',
+          'Accept-Language': 'en-IN,en;q=0.9',
         },
-        (resH) => {
-          let data = '';
-          resH.on('data', (c) => (data += c));
-          resH.on('end', () => {
-            try {
-              const json = JSON.parse(data);
-              if (Array.isArray(json) && json.length > 0) {
-                const list = json.map((it) => {
-                  const rawName = it.name || (it.display_name ? it.display_name.split(',')[0].trim() : q);
-                  const addr = it.address || {};
-                  const locality = addr.suburb || addr.neighbourhood || addr.road || '';
-                  const city = addr.city || addr.town || addr.village || addr.county || addr.state_district || '';
-                  const state = addr.state || '';
-                  const country = addr.country || 'India';
-                  const parts = [rawName, locality, city, state, country].filter(Boolean);
-                  const uniqueParts = [...new Set(parts)];
-                  const displayName = uniqueParts.join(', ');
+        4500
+      ),
+      fetchJsonRemote(openMeteoGeoUrl, { 'User-Agent': 'RakshaSetuSafetyApp/1.0' }, 4000),
+    ]);
 
-                  return {
-                    name: rawName,
-                    displayName,
-                    city: city || locality || state,
-                    state,
-                    country,
-                    latitude: parseFloat(it.lat),
-                    longitude: parseFloat(it.lon),
-                  };
-                });
-                return resolve(list);
-              }
-            } catch (_) {}
-            resolve([]);
-          });
-        }
-      );
-      reqH.on('error', () => resolve([]));
-      reqH.on('timeout', () => {
-        reqH.destroy();
-        resolve([]);
-      });
-    });
+    const rawCandidates = [];
+
+    // 1. Photon Komoot (best for partial autocomplete + hotels/shops/landmarks + proximity bias)
+    if (Array.isArray(photonJson?.features)) {
+      for (const feat of photonJson.features) {
+        const coords = feat?.geometry?.coordinates;
+        const p = feat?.properties || {};
+        if (!Array.isArray(coords) || coords.length < 2) continue;
+        const lon = Number(coords[0]);
+        const lat = Number(coords[1]);
+        if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+        const name = p.name || p.street || p.city || p.district || q;
+        const parts = [name, p.street && p.street !== name ? p.street : '', p.district || p.county || '', p.city || '', p.state || '', p.country || 'India'].filter(Boolean);
+        rawCandidates.push({
+          name,
+          displayName: [...new Set(parts)].join(', '),
+          city: p.city || p.district || p.state || '',
+          state: p.state || '',
+          country: p.country || 'India',
+          latitude: lat,
+          longitude: lon,
+        });
+      }
+    }
+
+    // 2. Nominatim OpenStreetMap
+    if (Array.isArray(nominatimJson)) {
+      for (const it of nominatimJson) {
+        const lat = parseFloat(it.lat);
+        const lon = parseFloat(it.lon);
+        if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+        const rawName = it.name || (it.display_name ? it.display_name.split(',')[0].trim() : q);
+        const addr = it.address || {};
+        const locality = addr.suburb || addr.neighbourhood || addr.road || '';
+        const city = addr.city || addr.town || addr.village || addr.county || addr.state_district || '';
+        const state = addr.state || '';
+        const country = addr.country || 'India';
+        const parts = [rawName, locality, city, state, country].filter(Boolean);
+        rawCandidates.push({
+          name: rawName,
+          displayName: [...new Set(parts)].join(', '),
+          city: city || locality || state,
+          state,
+          country,
+          latitude: lat,
+          longitude: lon,
+        });
+      }
+    }
+
+    // 3. Open-Meteo Geocoding (reliable cities/towns/villages across India)
+    if (Array.isArray(omGeoJson?.results)) {
+      for (const r of omGeoJson.results) {
+        if (r.country_code && r.country_code !== 'IN') continue;
+        const lat = Number(r.latitude);
+        const lon = Number(r.longitude);
+        if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+        const parts = [r.name, r.admin2 || '', r.admin1 || '', r.country || 'India'].filter(Boolean);
+        rawCandidates.push({
+          name: r.name,
+          displayName: [...new Set(parts)].join(', '),
+          city: r.admin2 || r.name || '',
+          state: r.admin1 || '',
+          country: r.country || 'India',
+          latitude: lat,
+          longitude: lon,
+        });
+      }
+    }
+
+    const deduped = [];
+    const seenKeys = new Set();
+    for (const item of rawCandidates) {
+      const coordKey = `${item.name.toLowerCase().trim()}_${item.latitude.toFixed(2)}_${item.longitude.toFixed(2)}`;
+      if (seenKeys.has(coordKey)) continue;
+      seenKeys.add(coordKey);
+      deduped.push(item);
+      if (deduped.length >= limit) break;
+    }
 
     return res.json({
       success: true,
       query: q,
-      count: results.length,
-      suggestions: results,
+      count: deduped.length,
+      suggestions: deduped,
     });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message, suggestions: [] });

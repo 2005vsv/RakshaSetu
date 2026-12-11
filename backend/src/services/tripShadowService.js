@@ -603,9 +603,10 @@ function renderPublicShadowHtml(token) {
     function initMap(lat, lng) {
       if (map) return;
       map = L.map("map").setView([lat || 15.8497, lng || 74.4977], 13);
-      L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-        maxZoom: 19,
-        attribution: "&copy; OpenStreetMap"
+      L.tileLayer("https://mt{s}.google.com/vt/lyrs=m&x={x}&y={y}&z={z}", {
+        maxZoom: 21,
+        subdomains: ["0", "1", "2", "3"],
+        attribution: "&copy; Google Maps"
       }).addTo(map);
     }
 

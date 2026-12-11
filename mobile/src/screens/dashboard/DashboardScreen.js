@@ -21,6 +21,7 @@ import { API_ENDPOINTS } from '../../config/api';
 import locationService from '../../services/locationService';
 import emergencyService from '../../services/emergencyService';
 import socketService from '../../services/socketService';
+import { scanEnvironmentalHazards } from '../../services/weatherHazardService';
 
 // Helper: Convert GeoJSON polygon coordinates to Leaflet [lat, lng] format
 function extractLeafletRings(geometry) {
@@ -199,6 +200,7 @@ export default function DashboardScreen({ navigation }) {
   const [activeZones, setActiveZones] = useState([]);
   const [envScan, setEnvScan] = useState(null);
   const [scanningEnv, setScanningEnv] = useState(false);
+  const [envError, setEnvError] = useState('');
   const [showEnvRadarModal, setShowEnvRadarModal] = useState(false);
   const [riskAssessment, setRiskAssessment] = useState({
     safetyScore: 95,
@@ -215,31 +217,30 @@ export default function DashboardScreen({ navigation }) {
   });
 
   const fetchEnvironmentalHazards = useCallback(async (targetCoords = null, scenario = '') => {
-    const loc = targetCoords || currentCoords || locationService.lastLocation;
-    if (!loc || !Number.isFinite(Number(loc.latitude)) || !Number.isFinite(Number(loc.longitude))) {
-      return;
-    }
     setScanningEnv(true);
+    setEnvError('');
     try {
-      const params = {
-        lat: Number(loc.latitude),
-        lng: Number(loc.longitude),
-        ...(scenario ? { scenario } : {}),
-      };
-      const res = await apiClient.get(API_ENDPOINTS.HAZARDS_LIVE, { params, timeout: 14000 });
-      if (res?.data?.success) {
-        setEnvScan(res.data);
+      const data = await scanEnvironmentalHazards({
+        coords: targetCoords || currentCoords || locationService.lastLocation,
+        scenario,
+      });
+      if (data?.success) {
+        setEnvScan(data);
+        if (data.weather?.tempC == null) {
+          setEnvError('Live weather feed unreachable right now. Check mobile data/Wi-Fi and tap Refresh.');
+        }
+      } else {
+        setEnvError('Enable GPS location permission so Radar can fetch weather & hazards for your area.');
       }
     } catch (_) {
+      setEnvError('Could not fetch live weather. Tap Refresh Live Scan.');
     } finally {
       setScanningEnv(false);
     }
   }, [currentCoords]);
 
   useEffect(() => {
-    if (currentCoords && Number.isFinite(Number(currentCoords.latitude)) && Number.isFinite(Number(currentCoords.longitude))) {
-      fetchEnvironmentalHazards(currentCoords);
-    }
+    fetchEnvironmentalHazards(currentCoords);
   }, [currentCoords, fetchEnvironmentalHazards]);
 
   // Fast concurrent data loading via Promise.allSettled
@@ -401,6 +402,7 @@ export default function DashboardScreen({ navigation }) {
   const onRefresh = () => {
     setRefreshing(true);
     loadDashboardData();
+    fetchEnvironmentalHazards(currentCoords);
   };
 
   const activeTripsCount = tripsList.filter((t) => t?.status === 'active').length;
@@ -549,7 +551,12 @@ export default function DashboardScreen({ navigation }) {
             : null,
         ]}
         activeOpacity={0.85}
-        onPress={() => setShowEnvRadarModal(true)}
+        onPress={() => {
+          setShowEnvRadarModal(true);
+          if (envScan?.weather?.tempC == null) {
+            fetchEnvironmentalHazards(currentCoords);
+          }
+        }}
       >
         <View style={styles.envRadarIconContainer}>
           <Ionicons
@@ -560,8 +567,8 @@ export default function DashboardScreen({ navigation }) {
         </View>
         <View style={styles.sosTextContainer}>
           <Text style={styles.envHeroTitle} numberOfLines={1}>
-            {envScan?.weather
-              ? `🌦️ ${envScan.weather.tempC ?? '--'}°C • ${envScan.weather.condition}`
+            {envScan?.weather?.tempC != null
+              ? `🌦️ ${envScan.weather.tempC}°C • ${envScan.weather.condition}`
               : scanningEnv
               ? '🛰️ Scanning Live Weather & Hazards...'
               : '🛰️ Open-Meteo Weather & Radar'}
@@ -881,6 +888,11 @@ export default function DashboardScreen({ navigation }) {
             </View>
 
             <ScrollView showsVerticalScrollIndicator={false}>
+              {Boolean(envError) && (
+                <View style={[styles.envModalSection, { borderColor: 'rgba(245,158,11,0.45)' }]}>
+                  <Text style={{ color: '#fbbf24', fontSize: 12, fontWeight: '700' }}>⚠️ {envError}</Text>
+                </View>
+              )}
               <View style={styles.envModalSection}>
                 <Text style={styles.envSectionLabel}>LIVE WEATHER & LANDSLIDE TELEMETRY</Text>
                 <Text style={styles.envRowText}>

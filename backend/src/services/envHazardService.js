@@ -88,14 +88,14 @@ async function queryOpenMeteoWeather(lat, lng) {
     `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lng}` +
     `&current=temperature_2m,relative_humidity_2m,precipitation,rain,weather_code,wind_gusts_10m,visibility` +
     `&hourly=precipitation,soil_moisture_0_to_7cm&past_hours=24&forecast_hours=2&timezone=auto`;
-  return fetchJson(url, 5500);
+  return fetchJson(url, 8500);
 }
 
 async function queryOpenMeteoFlood(lat, lng) {
   const url =
     `https://flood-api.open-meteo.com/v1/flood?latitude=${lat}&longitude=${lng}` +
     `&daily=river_discharge,river_discharge_mean&forecast_days=2`;
-  return fetchJson(url, 5000);
+  return fetchJson(url, 8000);
 }
 
 async function queryUsgsEarthquakes(lat, lng) {
@@ -104,13 +104,13 @@ async function queryUsgsEarthquakes(lat, lng) {
     `https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson` +
     `&starttime=${encodeURIComponent(since)}&minmagnitude=3.5` +
     `&latitude=${lat}&longitude=${lng}&maxradiuskm=300&limit=5`;
-  return fetchJson(url, 5000);
+  return fetchJson(url, 8000);
 }
 
 async function queryGdacsDisasters() {
   const url =
     `https://www.gdacs.org/gdacsapi/api/events/geteventlist/SEARCH?eventlist=EQ,FL,TC,WF&alertlevel=Orange;Red`;
-  return fetchJson(url, 5500);
+  return fetchJson(url, 8500);
 }
 
 async function queryNasaFirmsWildfires(lat, lng) {
@@ -492,7 +492,10 @@ async function scanLiveEnvironmentalHazards({ lat, lng, destLat = null, destLng 
       checkedAt: new Date().toISOString(),
     };
 
-    hazardCache.set(cacheKey, { ts: Date.now(), data: baseResult });
+    // Only cache when live weather telemetry succeeded so transient failures don't stick
+    if (weatherSummary.tempC !== null) {
+      hazardCache.set(cacheKey, { ts: Date.now(), data: baseResult });
+    }
   }
 
   // Optional non-destructive classroom demo simulation overlay

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { MapContainer, TileLayer, Marker, Popup, Polygon, Circle, Polyline, Tooltip, useMap } from "react-leaflet";
+import { MapContainer, TileLayer, LayersControl, Marker, Popup, Polygon, Circle, Polyline, Tooltip, useMap } from "react-leaflet";
 import "leaflet/dist/leaflet.css";
 import L from "leaflet";
 import markerIconPng from "../marker-icon.png";
@@ -163,7 +163,24 @@ export default function MapView({
 
   return (
     <MapContainer center={center} zoom={11} style={{ height: "520px", width: "100%" }}>
-      <TileLayer url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" />
+      <LayersControl position="topright">
+        <LayersControl.BaseLayer checked name="Google Street Map">
+          <TileLayer
+            url="https://mt{s}.google.com/vt/lyrs=m&x={x}&y={y}&z={z}"
+            subdomains={["0", "1", "2", "3"]}
+            maxZoom={21}
+            attribution="&copy; Google Maps"
+          />
+        </LayersControl.BaseLayer>
+        <LayersControl.BaseLayer name="Google Hybrid Satellite">
+          <TileLayer
+            url="https://mt{s}.google.com/vt/lyrs=y&x={x}&y={y}&z={z}"
+            subdomains={["0", "1", "2", "3"]}
+            maxZoom={21}
+            attribution="&copy; Google Maps"
+          />
+        </LayersControl.BaseLayer>
+      </LayersControl>
       <MapCameraController focusTarget={focusTarget} />
 
       {/* Live Breadcrumb Walking Trail for tracked tourist */}

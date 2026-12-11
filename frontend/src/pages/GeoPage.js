@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import AdminLayout from "../components/AdminLayout";
-import { MapContainer, TileLayer, Polygon, Popup } from "react-leaflet";
+import { MapContainer, TileLayer, LayersControl, Polygon, Popup } from "react-leaflet";
 import "leaflet/dist/leaflet.css";
 import { nodeApi } from "../services/api";
 import { connectRealtime } from "../services/realtime";
@@ -158,10 +158,24 @@ export default function GeoPage() {
             </div>
           </div>
           <MapContainer center={mapCenter} zoom={7} style={{ height: 480, width: "100%" }}>
-            <TileLayer
-              attribution="&copy; OpenStreetMap contributors"
-              url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-            />
+            <LayersControl position="topright">
+              <LayersControl.BaseLayer checked name="Google Street Map">
+                <TileLayer
+                  attribution="&copy; Google Maps"
+                  url="https://mt{s}.google.com/vt/lyrs=m&x={x}&y={y}&z={z}"
+                  subdomains={["0", "1", "2", "3"]}
+                  maxZoom={21}
+                />
+              </LayersControl.BaseLayer>
+              <LayersControl.BaseLayer name="Google Hybrid Satellite">
+                <TileLayer
+                  attribution="&copy; Google Maps"
+                  url="https://mt{s}.google.com/vt/lyrs=y&x={x}&y={y}&z={z}"
+                  subdomains={["0", "1", "2", "3"]}
+                  maxZoom={21}
+                />
+              </LayersControl.BaseLayer>
+            </LayersControl>
             {zones
               .filter((zone) => zone.is_active !== false)
               .flatMap((zone) =>

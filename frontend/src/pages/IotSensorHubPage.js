@@ -3,6 +3,7 @@ import AdminLayout from "../components/AdminLayout";
 import {
   MapContainer,
   TileLayer,
+  LayersControl,
   Polygon,
   CircleMarker,
   Marker,
@@ -930,10 +931,24 @@ export default function IotSensorHubPage() {
             zoom={String(selectedSensor?.nodeId || "").startsWith("IOT-CAMPUS-") ? 18 : 9}
             style={{ height: 460, width: "100%" }}
           >
-            <TileLayer
-              attribution="&copy; OpenStreetMap contributors"
-              url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-            />
+            <LayersControl position="topright">
+              <LayersControl.BaseLayer checked name="Google Street Map">
+                <TileLayer
+                  attribution="&copy; Google Maps"
+                  url="https://mt{s}.google.com/vt/lyrs=m&x={x}&y={y}&z={z}"
+                  subdomains={["0", "1", "2", "3"]}
+                  maxZoom={21}
+                />
+              </LayersControl.BaseLayer>
+              <LayersControl.BaseLayer name="Google Hybrid Satellite">
+                <TileLayer
+                  attribution="&copy; Google Maps"
+                  url="https://mt{s}.google.com/vt/lyrs=y&x={x}&y={y}&z={z}"
+                  subdomains={["0", "1", "2", "3"]}
+                  maxZoom={21}
+                />
+              </LayersControl.BaseLayer>
+            </LayersControl>
             <MapViewUpdater
               center={mapCenter}
               zoom={String(selectedSensor?.nodeId || "").startsWith("IOT-CAMPUS-") ? 18 : 11}

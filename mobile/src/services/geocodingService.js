@@ -1,4 +1,5 @@
 import apiClient from './apiClient';
+import locationService from './locationService';
 
 // Built-in instant suggestions for popular Indian tourist destinations, cities & landmarks (Google Maps style)
 export const POPULAR_INDIAN_DESTINATIONS = [
@@ -600,96 +601,155 @@ export const POPULAR_INDIAN_DESTINATIONS = [
 ];
 
 class GeocodingService {
+  mergeUniqueSuggestions(primaryList = [], secondaryList = [], limit = 8) {
+    const seen = new Set();
+    const merged = [];
+    for (const item of [...primaryList, ...secondaryList]) {
+      if (!item || !Number.isFinite(Number(item.latitude)) || !Number.isFinite(Number(item.longitude))) {
+        continue;
+      }
+      const key = `${(item.name || item.displayName || '').toLowerCase().trim()}_${Number(item.latitude).toFixed(2)}_${Number(item.longitude).toFixed(2)}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        merged.push(item);
+      }
+      if (merged.length >= limit) break;
+    }
+    return merged;
+  }
+
   /**
-   * Search places anywhere across India with instant Google-Maps style autocomplete
+   * Search places anywhere across India with instant multi-engine autocomplete
    */
-  async searchPlaces(query) {
+  async searchPlaces(query, biasCoords = null) {
     if (!query || typeof query !== 'string' || query.trim().length < 2) {
       return [];
     }
 
-    const q = query.trim().toLowerCase();
+    const trimmed = query.trim();
+    const q = trimmed.toLowerCase();
+    const coords = biasCoords || locationService.lastLocation || null;
+    const hasBias = coords && Number.isFinite(Number(coords.latitude)) && Number.isFinite(Number(coords.longitude));
 
-    // 1. Instant local matching for common destinations (0ms latency)
+    // 1. Instant local matching for common destinations
     const localMatches = POPULAR_INDIAN_DESTINATIONS.filter((item) => {
       const haystack = `${item.name} ${item.displayName} ${item.city} ${item.state}`.toLowerCase();
       return haystack.includes(q);
     });
 
-    // 2. Query backend geocoding endpoint (backed by OpenStreetMap Nominatim with full address details)
+    // 2. Query backend multi-engine search (/locations/search: Photon + Nominatim + Open-Meteo)
     try {
+      const params = { q: trimmed, limit: 8 };
+      if (hasBias) {
+        params.lat = Number(coords.latitude);
+        params.lng = Number(coords.longitude);
+      }
       const res = await apiClient.get('/locations/search', {
-        params: { q: query.trim(), limit: 6 },
-        timeout: 4500,
+        params,
+        timeout: 6500,
       });
 
       if (res?.data?.success && Array.isArray(res.data.suggestions) && res.data.suggestions.length > 0) {
-        // Merge server suggestions with local matches, avoiding duplicates
-        const seen = new Set();
-        const merged = [];
-
-        for (const item of [...res.data.suggestions, ...localMatches]) {
-          const key = (item.name || item.displayName || '').toLowerCase().trim();
-          if (!seen.has(key)) {
-            seen.add(key);
-            merged.push(item);
-          }
-        }
-        return merged.slice(0, 6);
+        return this.mergeUniqueSuggestions(res.data.suggestions, localMatches, 8);
       }
-    } catch (_) {
-      // Backend unavailable, fallback directly to public OpenStreetMap Nominatim
-      try {
-        const nominatimUrl = `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(query.trim())}&limit=6&addressdetails=1&countrycodes=in`;
-        const directRes = await fetch(nominatimUrl, {
-          headers: {
-            'User-Agent': 'RakshaSetuSafetyApp/1.0',
-            'Accept-Language': 'en-IN,en;q=0.9',
-          },
-        });
-        const json = await directRes.json();
+    } catch (_) {}
 
-        if (Array.isArray(json) && json.length > 0) {
-          const directItems = json.map((it) => {
-            const rawName = it.name || (it.display_name ? it.display_name.split(',')[0].trim() : query.trim());
-            const addr = it.address || {};
-            const locality = addr.suburb || addr.neighbourhood || addr.road || '';
-            const city = addr.city || addr.town || addr.village || addr.county || addr.state_district || '';
-            const state = addr.state || '';
-            const country = addr.country || 'India';
-            const parts = [rawName, locality, city, state, country].filter(Boolean);
-            const uniqueParts = [...new Set(parts)];
-            const displayName = uniqueParts.join(', ');
+    // 3. Direct multi-engine device fallback (if backend cold/empty): Photon + Open-Meteo Geo + Nominatim
+    try {
+      const photonUrl =
+        `https://photon.komoot.io/api/?q=${encodeURIComponent(trimmed)}&limit=8&lang=en&bbox=68.0,6.5,97.5,37.5` +
+        (hasBias ? `&lat=${Number(coords.latitude)}&lon=${Number(coords.longitude)}` : '');
+      const openMeteoGeoUrl = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(trimmed)}&count=6&language=en&format=json`;
+      const nominatimUrl = `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(trimmed)}&limit=6&addressdetails=1&countrycodes=in`;
 
-            return {
-              name: rawName,
-              displayName,
-              city: city || locality || state,
-              state,
-              latitude: parseFloat(it.lat),
-              longitude: parseFloat(it.lon),
-            };
+      const fetchJsonSafe = async (url, headers = {}) => {
+        try {
+          const r = await fetch(url, { headers });
+          if (!r.ok) return null;
+          return await r.json();
+        } catch (_) {
+          return null;
+        }
+      };
+
+      const [photonJson, omGeoJson, nomJson] = await Promise.all([
+        fetchJsonSafe(photonUrl),
+        fetchJsonSafe(openMeteoGeoUrl),
+        fetchJsonSafe(nominatimUrl, {
+          'User-Agent': 'RakshaSetuSafetyApp/1.0',
+          'Accept-Language': 'en-IN,en;q=0.9',
+        }),
+      ]);
+
+      const directItems = [];
+
+      if (Array.isArray(photonJson?.features)) {
+        for (const feat of photonJson.features) {
+          const c = feat?.geometry?.coordinates;
+          const p = feat?.properties || {};
+          if (!Array.isArray(c) || c.length < 2) continue;
+          const lon = Number(c[0]);
+          const lat = Number(c[1]);
+          if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+          const name = p.name || p.street || p.city || trimmed;
+          const parts = [name, p.street && p.street !== name ? p.street : '', p.district || p.county || '', p.city || '', p.state || '', p.country || 'India'].filter(Boolean);
+          directItems.push({
+            name,
+            displayName: [...new Set(parts)].join(', '),
+            city: p.city || p.district || p.state || '',
+            state: p.state || '',
+            latitude: lat,
+            longitude: lon,
           });
-
-          if (directItems.length > 0) {
-            const seen = new Set();
-            const merged = [];
-            for (const item of [...directItems, ...localMatches]) {
-              const key = (item.name || item.displayName || '').toLowerCase().trim();
-              if (!seen.has(key)) {
-                seen.add(key);
-                merged.push(item);
-              }
-            }
-            return merged.slice(0, 6);
-          }
         }
-      } catch (err) {
-        console.warn('Direct Nominatim geocoding warning:', err.message);
       }
+
+      if (Array.isArray(omGeoJson?.results)) {
+        for (const r of omGeoJson.results) {
+          if (r.country_code && r.country_code !== 'IN') continue;
+          const lat = Number(r.latitude);
+          const lon = Number(r.longitude);
+          if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+          const parts = [r.name, r.admin2 || '', r.admin1 || '', r.country || 'India'].filter(Boolean);
+          directItems.push({
+            name: r.name,
+            displayName: [...new Set(parts)].join(', '),
+            city: r.admin2 || r.name || '',
+            state: r.admin1 || '',
+            latitude: lat,
+            longitude: lon,
+          });
+        }
+      }
+
+      if (Array.isArray(nomJson)) {
+        for (const it of nomJson) {
+          const rawName = it.name || (it.display_name ? it.display_name.split(',')[0].trim() : trimmed);
+          const addr = it.address || {};
+          const locality = addr.suburb || addr.neighbourhood || addr.road || '';
+          const city = addr.city || addr.town || addr.village || addr.county || addr.state_district || '';
+          const state = addr.state || '';
+          const country = addr.country || 'India';
+          const parts = [rawName, locality, city, state, country].filter(Boolean);
+          directItems.push({
+            name: rawName,
+            displayName: [...new Set(parts)].join(', '),
+            city: city || locality || state,
+            state,
+            latitude: parseFloat(it.lat),
+            longitude: parseFloat(it.lon),
+          });
+        }
+      }
+
+      if (directItems.length > 0) {
+        return this.mergeUniqueSuggestions(directItems, localMatches, 8);
+      }
+    } catch (err) {
+      console.warn('Direct multi-engine geocoding warning:', err.message);
     }
 
-    return localMatches.slice(0, 6);
+    return localMatches.slice(0, 8);
   }
 
   /**
